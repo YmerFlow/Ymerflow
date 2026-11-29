@@ -2,7 +2,7 @@ import { LayerType, registerLayerType, AXIS_GEOMETRY, crsToQkX, crsToQkY } from 
 import { fillColorArrays, toFloat32Array, resolveDataPath, getFrom, getKeys } from '../colorUtils.js';
 import { selectSoundingOnClick, soundingFromPickX, soundingFromPickId } from '../soundingMatch.js';
 import {
-  MARKER_HALF_WIDTH, appendMarkerInstance, markerXUniforms, markerGeoUniforms,
+  MARKER_HALF_WIDTH, markerXUniforms, markerGeoUniforms,
   currentSoundingSchema, showCurrentSoundingSchema,
 } from './soundingLineMarker.js';
 
@@ -260,21 +260,43 @@ class ResistivityCurtain2D extends ResistivityCurtainBase {
       if (isFinite(bot[i])) { yMin = Math.min(yMin, bot[i]); yMax = Math.max(yMax, bot[i]); }
     }
 
-    const attributes = { cx: QUAD_CX, cy: QUAD_CY, x, xPrev: xP, xNext: xN, top, bot, resistivity: col, isMarker };
-    // Always-present marker instance spanning the curtain's elevation extent; position/visibility
-    // from the u_marker* uniforms (fast path). The per-instance `x` here is a placeholder.
-    const instanceCount = appendMarkerInstance(attributes, n,
-      { x: 0, xPrev: 0, xNext: 0, top: yMax, bot: yMin, resistivity: 1, isMarker: 1 });
+    const divisors = { x: 1, xPrev: 1, xNext: 1, top: 1, bot: 1, resistivity: 1, isMarker: 1 };
+    const markerUniforms = markerXUniforms(parameters, xdistRaw);
+    const domains = { xdist_m: [xMin, xMax], elevation_m: [yMin, yMax], resistivity: [resMin, resMax] };
 
-    return [{
-      attributes,
-      attributeDivisors: { x: 1, xPrev: 1, xNext: 1, top: 1, bot: 1, resistivity: 1, isMarker: 1 },
-      uniforms: { ...markerXUniforms(parameters, xdistRaw) },
-      domains: { xdist_m: [xMin, xMax], elevation_m: [yMin, yMax], resistivity: [resMin, resMax] },
+    const dataLayer = {
+      attributes: { cx: QUAD_CX, cy: QUAD_CY, x, xPrev: xP, xNext: xN, top, bot, resistivity: col, isMarker },
+      attributeDivisors: divisors,
+      uniforms: { ...markerUniforms },
+      domains,
       primitive: 'triangles',
       vertexCount: 6,
-      instanceCount,
-    }];
+      instanceCount: n,
+    };
+
+    // Current-sounding marker as its OWN trailing sublayer (one instance). A separate sublayer
+    // gets its own depth slice, so it stacks on top of the cells instead of z-fighting them
+    // (gladly's depth test is 'less' and every cell in the data sublayer shares that sublayer's
+    // one slice); selection: 'none' keeps it out of any lasso mask. Position/visibility come from
+    // the u_marker* uniforms (fast path); the per-instance `x` is a placeholder, top/bot span the
+    // curtain's elevation extent.
+    const markerLayer = {
+      attributes: {
+        cx: QUAD_CX, cy: QUAD_CY,
+        x: new Float32Array([0]), xPrev: new Float32Array([0]), xNext: new Float32Array([0]),
+        top: new Float32Array([yMax]), bot: new Float32Array([yMin]),
+        resistivity: new Float32Array([1]), isMarker: new Float32Array([1]),
+      },
+      attributeDivisors: divisors,
+      uniforms: { ...markerUniforms },
+      domains,
+      primitive: 'triangles',
+      vertexCount: 6,
+      instanceCount: 1,
+      selection: 'none',
+    };
+
+    return [dataLayer, markerLayer];
   }
 }
 
@@ -488,29 +510,53 @@ class ResistivityCurtain3D extends ResistivityCurtainBase {
       instanceCount += outline.count;
     }
 
-    // Always-present marker instance; geo position/visibility from the u_marker* uniforms.
-    instanceCount = appendMarkerInstance(attributes, instanceCount, {
-      gx: 0, gz: 0, gxPrev: 0, gzPrev: 0, gxNext: 0, gzNext: 0,
-      top: yMax, bot: yMin, resistivity: 1, isMarker: 1, isOutline: 0, soundingId: 0,
-    });
+    const divisors = {
+      gx: 1, gz: 1, gxPrev: 1, gzPrev: 1, gxNext: 1, gzNext: 1,
+      top: 1, bot: 1, resistivity: 1, isMarker: 1, isOutline: 1, soundingId: 1,
+    };
+    const markerUniforms = markerGeoUniforms(parameters, nS, gxFull, gzFull);
+    const domains = {
+      [xAxisQk]:  [gxMin, gxMax],
+      elevation_m: [yMin, yMax],
+      [zAxisQk]:  [gzMin, gzMax],
+      resistivity: [resMin, resMax],
+    };
 
-    return [{
+    const dataLayer = {
       attributes,
-      attributeDivisors: {
-        gx: 1, gz: 1, gxPrev: 1, gzPrev: 1, gxNext: 1, gzNext: 1,
-        top: 1, bot: 1, resistivity: 1, isMarker: 1, isOutline: 1, soundingId: 1,
-      },
-      uniforms: { ...markerGeoUniforms(parameters, nS, gxFull, gzFull) },
-      domains: {
-        [xAxisQk]:  [gxMin, gxMax],
-        elevation_m: [yMin, yMax],
-        [zAxisQk]:  [gzMin, gzMax],
-        resistivity: [resMin, resMax],
-      },
+      attributeDivisors: divisors,
+      uniforms: { ...markerUniforms },
+      domains,
       primitive: 'triangles',
       vertexCount: 6,
       instanceCount,
-    }];
+    };
+
+    // Current-sounding marker as its OWN trailing sublayer (one instance). On the 3D curtain the
+    // zAxis is set, so every sublayer keeps true depth occlusion ([0,0] slice) — the marker is
+    // correctly hidden behind curtain in front of it — but it must still be its own sublayer so it
+    // stays out of any lasso mask (selection: 'none'). Geo position/visibility from the u_marker*
+    // uniforms (fast path); per-instance geo values are placeholders, top/bot span the extent.
+    const markerLayer = {
+      attributes: {
+        cx: QUAD_CX, cy: QUAD_CY,
+        gx: new Float32Array([0]), gz: new Float32Array([0]),
+        gxPrev: new Float32Array([0]), gzPrev: new Float32Array([0]),
+        gxNext: new Float32Array([0]), gzNext: new Float32Array([0]),
+        top: new Float32Array([yMax]), bot: new Float32Array([yMin]),
+        resistivity: new Float32Array([1]), isMarker: new Float32Array([1]),
+        isOutline: new Float32Array([0]), soundingId: new Float32Array([0]),
+      },
+      attributeDivisors: divisors,
+      uniforms: { ...markerUniforms },
+      domains,
+      primitive: 'triangles',
+      vertexCount: 6,
+      instanceCount: 1,
+      selection: 'none',
+    };
+
+    return [dataLayer, markerLayer];
   }
 
   // One outline instance per top/bottom edge segment between adjacent soundings in a flightline.

@@ -122,8 +122,8 @@ const flightlinePlot = new LayerType({
     const attribs  = { x, y, r, g, b, isMarker: noMarker };
     const mode     = parameters.mode || 'markers';
     const results  = [];
-    // Position/visibility of the marker point come from these uniforms (fast path); both passes
-    // bind them (the shader declares them unconditionally).
+    // Position/visibility of the marker point come from these uniforms (fast path); every pass
+    // binds them (the shader declares them unconditionally).
     const markerUniforms = markerXYUniforms(parameters, x, y);
 
     const xDom = finiteExtent(x);
@@ -132,14 +132,25 @@ const flightlinePlot = new LayerType({
     if (xDom) domains[xQK] = xDom;
     if (yDom) domains[yQK] = yDom;
 
-    // The always-present current-sounding marker is an extra highlighted point, appended to the
-    // points pass only (a line pass would draw a stray segment to it); its position is supplied
-    // by u_markerX/u_markerY, so the appended point here is a placeholder.
-    const grow = (arr, v) => { const o = new Float32Array(arr.length + 1); o.set(arr); o[arr.length] = v; return o; };
-    const pointAttribs = { x: grow(x, 0), y: grow(y, 0), r: grow(r, 0), g: grow(g, 0), b: grow(b, 0), isMarker: grow(noMarker, 1) };
+    if (mode.includes('markers')) results.push({ attributes: attribs, uniforms: { pointSize: 3.0, ...markerUniforms }, primitive: 'points',     domains });
+    if (mode.includes('lines'))   results.push({ attributes: attribs, uniforms: { pointSize: 1.0, ...markerUniforms }, primitive: 'line strip', domains });
 
-    if (mode.includes('markers')) results.push({ attributes: pointAttribs, uniforms: { pointSize: 3.0, ...markerUniforms }, primitive: 'points',     domains });
-    if (mode.includes('lines'))   results.push({ attributes: attribs,      uniforms: { pointSize: 1.0, ...markerUniforms }, primitive: 'line strip', domains });
+    // Current-sounding marker as its OWN trailing sublayer (a single highlighted point). A separate
+    // sublayer gets its own depth slice, so the marker draws on top of the data points instead of
+    // z-fighting the sounding's own point under gladly's 'less' depth test; selection: 'none' keeps
+    // it out of any lasso mask. Position/visibility come from u_markerX/u_markerY (fast path), so
+    // the per-vertex x/y here are placeholders. Shown only in the marker modes — matching the
+    // previous embedded-point behaviour (a stray line segment would otherwise reach it).
+    if (mode.includes('markers')) {
+      const one = new Float32Array(1);
+      results.push({
+        attributes: { x: one, y: one, r: one, g: one, b: one, isMarker: new Float32Array([1]) },
+        uniforms: { pointSize: 3.0, ...markerUniforms },
+        primitive: 'points',
+        domains,
+        selection: 'none',
+      });
+    }
     return results;
   },
 });

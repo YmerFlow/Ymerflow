@@ -64,23 +64,14 @@ export function markerLineTile(fill = {}) {
 }
 
 // ─── Instanced-quad marker (ResistivityCurtain, GateAnomalyPlot, …) ───────────────────
-// These plots draw their cells as one instanced quad draw. The marker is one extra instance
-// carrying isMarker=1; the plot's vert branches on isMarker to draw a thin vertical bar at
-// u_markerX. Drawing it in the same instanced draw (not a trailing layer) is deliberate — a
-// separate trailing layer gets dropped by gladly's build/epoch race after the cell compile.
+// These plots draw their cells as one instanced quad draw and the marker as a SEPARATE trailing
+// sublayer carrying one instance with isMarker=1; the plot's vert branches on isMarker to draw a
+// thin vertical bar at u_markerX. A separate sublayer (not an extra instance appended to the cell
+// draw) is deliberate: each sublayer gets its own depth slice so the marker stacks on top instead
+// of z-fighting the cells, and it can opt out of lasso masks with selection: 'none'.
 
 // Half-width of the marker bar, in clip-space units (WebGL can't widen a line primitive).
 export const MARKER_HALF_WIDTH = 0.003;
-
-// Append one always-present marker instance to an instanced draw: grows every per-instance
-// attribute by one, taking the marker's value for each from `markerValues`. Returns the new
-// instanceCount. The marker's position is supplied at draw time by u_markerX, so the per-instance
-// position values here are placeholders.
-export function appendMarkerInstance(attributes, instanceCount, markerValues) {
-  const grow = (arr, v) => { const out = new Float32Array(arr.length + 1); out.set(arr); out[arr.length] = v; return out; };
-  for (const [name, markerVal] of Object.entries(markerValues)) attributes[name] = grow(attributes[name], markerVal);
-  return instanceCount + 1;
-}
 
 // ─── Marker uniform-closure builders ──────────────────────────────────────────────────
 // Each returns regl uniforms that are functions, so they are re-evaluated every draw and pick
