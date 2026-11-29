@@ -13,10 +13,41 @@ The fix is to make the diff GPU-resident so:
 
 ---
 
+## gladly capabilities this plan relies on (now shipped in 0.0.30)
+
+The three gladly primitives this plan was written against are now available, so the
+"Required gladly change" below is no longer a prerequisite — it is a documented API:
+
+- **`ColumnData` instances are accepted directly as layer attribute values.** A `Selection`
+  implements `ColumnData` and can be passed as an attribute value in a layer spec or a
+  computation input (`deps/gladly/docs/user-api/Selection.md`, `.../user-api/Data.md`). Our
+  `DiffColumn` subclasses the same base and is passed the same way — no change to gladly's
+  `Layer.js` is needed. The base class lives at `src/data/ColumnData.js`; the reference
+  subclass is `src/selection/SelectionColumn.js`.
+- **The `ColumnData.resolve(path, regl)` contract is exactly what this plan assumed.** It
+  returns `{ glslExpr, textures }`, where `SelectionColumn.resolve` returns
+  `{ glslExpr: 'sampleColumn(${path}, a_pickId)', textures: { [path]: tiles.map(t => () => t.texture) } }`.
+  `DiffColumn.resolve` mirrors this verbatim. `sampleColumn` GLSL is injected automatically
+  (`SAMPLE_COLUMN_GLSL`).
+- **Per-sublayer `selection` override.** A gpu-layer returned by `createLayer` may carry its
+  own `selection` field: `'none'` opts it out of all selections, a name re-points or
+  introduces a selection (`deps/gladly/docs/extension-api/LayerTypes.md`,
+  `.../plans/done/per-sublayer-selection-name.md`). This matters for ChannelPlot: the
+  always-present decoration sublayers (e.g. `SoundingMarker`) must set `selection: 'none'` so
+  they never dilute the `inuse_brush` mask — otherwise a lasso returns a mask longer than the
+  data and the per-vertex blend below reads the wrong tiles.
+- **Selection writes auto-schedule a render.** `SelectionRegistry` wires `col._onWrite` to
+  `scheduleRender()` on every consumer plot, so writing the shared `inuse_brush`
+  `SelectionColumn` already re-renders without a `plot.update()`. The same is true for any
+  write to our `DiffColumn`'s FBOs followed by `plot.scheduleRender()`.
+
+---
+
 ## New Diff Representation
 
 Replace `inMemoryDiffs[dsName][channel]: Map<gateKey, Map<soundingIdx, 0|1>>` with a
-**`DiffColumn`** — a custom `ColumnData` subclass — per (dsName, channel).
+**`DiffColumn`** — a custom `ColumnData` subclass (base at `src/data/ColumnData.js`) — per
+(dsName, channel).
 
 `DiffColumn` has the same tile layout as the `inuse_brush` SelectionColumn (one FBO+texture
 per gate, N vertices per tile where N = nSegs × 2). It stores a 3-state value per vertex:
@@ -81,13 +112,15 @@ vInuseState = state;
 
 `inuse_state` is removed as a declared `in` attribute; `inuse_raw` and `diff` replace it.
 
-### Required gladly change
+### gladly support (already available — no gladly change needed)
 
-`createLayer` currently accepts `Float32Array` or computed-attribute expression objects as
-attribute values. It needs to also accept `ColumnData` instances (including `SelectionColumn`
-and the new `DiffColumn`), calling `.resolve(path, regl)` to get the `{ glslExpr, textures }`
-injection the same way built-in layer types use `SelectionColumn`. This is a small addition
-to `Layer.js`'s attribute resolution loop.
+As of gladly 0.0.30, `createLayer` attribute values already accept `ColumnData` instances
+(including `SelectionColumn` and our `DiffColumn`) alongside `Float32Array` and
+computed-attribute expression objects. gladly calls `.resolve(path, regl)` to get the
+`{ glslExpr, textures }` injection — the same path built-in layer types and `Selection` use.
+So the `diff` attribute is simply the `DiffColumn` instance; gladly injects
+`sampleColumn(diff, a_pickId)` and binds the per-tile textures for us. Step 3 of the
+Implementation Steps (the gladly `Layer.js` change) is therefore already done upstream.
 
 ---
 
@@ -169,14 +202,15 @@ trigger them without knowing about GPU objects.
    - One regl program (compiled once, cached); draws a fullscreen quad per tile
    - Handles the 4-packed texel format
 
-3. **Gladly: `ColumnData` attribute support in `Layer.js`**
-   - In the attribute upload loop, detect `ColumnData` instances and call `.resolve()` to
-     get the GLSL injection + texture bindings
+3. **Gladly: `ColumnData` attribute support** — ✅ already shipped in gladly 0.0.30. No work
+   needed; `createLayer` resolves `ColumnData` attribute values via `.resolve(path, regl)`.
 
 4. **PlotView selection handler** — replace JS loop with `blendDiff` call + `scheduleRender()`
 
 5. **ChannelPlot** — replace `inuse_state` Float32Array with `inuse_raw` + `diff` attributes;
-   update vertex shader
+   update vertex shader. Give any decoration/marker sublayers `selection: 'none'` so the
+   `inuse_brush` mask stays exactly the length of the data (gladly per-sublayer selection,
+   new in 0.0.30).
 
 6. **PlotView** — manage `DiffColumn` ref, register undo/save callbacks with ProcessContext
 
