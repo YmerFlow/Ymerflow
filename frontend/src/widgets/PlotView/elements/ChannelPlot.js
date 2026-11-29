@@ -170,23 +170,37 @@ registerLayerType('ChannelPlot', new LayerType({
       allIsMarker.push(new Float32Array(nSegs * 2));   // 0 for every data vertex
     }
 
-    // Always-present current-sounding marker as an extra 2-vertex tile (vertical line), in the
-    // same layer. Its position/visibility come from the u_marker* uniforms (fast path).
-    const marker = markerLineTile(
-      { gate_index: new Float32Array([0, 0]), inuse_state: new Float32Array([0, 0]) });
-    allXs.push(marker.x);
-    allYs.push(marker.y);
-    allGateIdxs.push(marker.gate_index);
-    allInuseStates.push(marker.inuse_state);
-    allIsMarker.push(marker.isMarker);
+    const markerUniforms = markerXUniforms(parameters, xdist);
 
-    return [{
+    // Data sublayer: the per-gate tiles only (first sublayer → its statics bake). Inherits
+    // parameters.selection, so a lasso mask is exactly gateKeys tiles — no marker element —
+    // which is what the InUse edit path's strict ownership guard checks for.
+    const dataLayer = {
       attributes: { x: allXs, y: allYs, gate_index: allGateIdxs, inuse_state: allInuseStates, isMarker: allIsMarker },
-      uniforms: { bad_color: badColor, ...markerXUniforms(parameters, xdist) },
+      uniforms: { bad_color: badColor, ...markerUniforms },
       domains: { gate_index: [0, gateIndices.length - 1], dbdt_abs_pT: [1e-12, 1e-6] },
       primitive: 'lines',
       lineWidth: 1,
-    }];
+    };
+
+    // Always-present current-sounding marker as its own sublayer (a single 2-vertex vertical
+    // line). selection: 'none' keeps it out of every lasso mask; position/visibility come from
+    // the u_marker* uniforms (fast path). Same shader via the shared LayerType vert/frag.
+    const marker = markerLineTile(
+      { gate_index: new Float32Array([0, 0]), inuse_state: new Float32Array([0, 0]) });
+    const markerLayer = {
+      attributes: {
+        x: [marker.x], y: [marker.y], gate_index: [marker.gate_index],
+        inuse_state: [marker.inuse_state], isMarker: [marker.isMarker],
+      },
+      uniforms: { bad_color: badColor, ...markerUniforms },
+      domains: { gate_index: [0, gateIndices.length - 1], dbdt_abs_pT: [1e-12, 1e-6] },
+      primitive: 'lines',
+      lineWidth: 1,
+      selection: 'none',
+    };
+
+    return [dataLayer, markerLayer];
   },
 
   // Tiled per gate, primitive 'lines': a_pickId is per-vertex, vertices come in pairs

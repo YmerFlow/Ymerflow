@@ -42,6 +42,16 @@ describe('cellEditEntries', () => {
   it('is null for a mask of another shape', () => {
     expect(cellEditEntries(new Float32Array(2 * (N - 1)), N, GATES, applyIdx)).toBe(null);
   });
+
+  it('accepts a mask sized exactly to the cells (no +1 marker element)', () => {
+    const mask = new Float32Array(N * GATES.length);
+    mask[0] = 1;
+    expect(cellEditEntries(mask, N, GATES, applyIdx)).toEqual([{ soundingIndex: 100, gateIndex: 0 }]);
+  });
+
+  it('rejects a +1 mask (the old marker-inclusive shape, or a stale/foreign mask)', () => {
+    expect(cellEditEntries(new Float32Array(N * GATES.length + 1), N, GATES, applyIdx)).toBe(null);
+  });
 });
 
 describe('segmentEditEntries', () => {
@@ -64,6 +74,43 @@ describe('soundingState', () => {
     expect(soundingState(1, 999, 0, inuse, diff)).toBe(2);
     expect(soundingState(2, 102, 1, inuse, diff)).toBe(0);
     expect(soundingState(2, 102, 1, null, null)).toBe(0);
+  });
+});
+
+describe('data sublayer carries no marker (the +1 regression)', () => {
+  const PATH = 'current.processed_data';
+  const raw = {
+    flightlines: { xdist: Float32Array.from([0, 10, 20, 30, 40]), apply_idx: applyIdx },
+    layer_data: {
+      Gate_Ch01: new Map(GATES.map(g => [g, Float32Array.from([100, 90, 80, 70, 60].map(v => v / 10 ** g))])),
+      InUse_Ch01: new Map(GATES.map(g => [g, new Float32Array(N).fill(1)])),
+    },
+  };
+  const params = { dataset: PATH, channel: 'Ch01', inUseMode: true };
+  const build = (type) => {
+    const data = { current: { processed_data: raw }, _inMemoryDiffs: {} };
+    return registeredLayerTypes[type].createLayer(null, params, data, { _rawData: data });
+  };
+
+  it('ChannelPlot: data sublayer has exactly one tile per gate; marker is a second selection:none sublayer', () => {
+    const [dataLayer, markerLayer] = build('ChannelPlot');
+    // Exactly gateKeys.length tiles, so index.jsx's arrays.length === gateKeys.length guard passes.
+    expect(dataLayer.attributes.x.length).toBe(GATES.length);
+    expect(dataLayer.selection).toBeUndefined();   // inherits parameters.selection
+    expect(markerLayer.selection).toBe('none');
+    expect(markerLayer.attributes.x.length).toBe(1);
+    expect(markerLayer.attributes.isMarker[0][0]).toBe(1);
+  });
+
+  it('GateAnomalyPlot: data sublayer instanceCount is exactly nCells; marker is a second selection:none sublayer', () => {
+    const [dataLayer, markerLayer] = build('GateAnomalyPlot');
+    // Exactly nSoundings * gateKeys.length cells, so cellEditEntries' length guard passes.
+    expect(dataLayer.instanceCount).toBe(N * GATES.length);
+    expect(dataLayer.attributes.inuse_state.length).toBe(N * GATES.length);
+    expect(dataLayer.selection).toBeUndefined();
+    expect(markerLayer.selection).toBe('none');
+    expect(markerLayer.instanceCount).toBe(1);
+    expect(markerLayer.attributes.isMarker[0]).toBe(1);
   });
 });
 

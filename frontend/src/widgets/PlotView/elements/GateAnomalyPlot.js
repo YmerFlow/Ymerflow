@@ -3,7 +3,7 @@ import { resolveDataPath, getFrom, getKeys, toFloat32Array } from '../colorUtils
 import { HEIGHT_COLUMNS, findHeightColumn, gateAnomalyColumn, heightAnomaly, heightCorrectedColumn } from '../gateAnomaly.js';
 import { globalSoundingIndex, soundingState } from '../inUseEdits.js';
 import { selectSoundingOnClick } from '../soundingMatch.js';
-import { MARKER_HALF_WIDTH, appendMarkerInstance, markerXUniforms, currentSoundingSchema, showCurrentSoundingSchema } from './soundingLineMarker.js';
+import { MARKER_HALF_WIDTH, markerXUniforms, currentSoundingSchema, showCurrentSoundingSchema } from './soundingLineMarker.js';
 
 const X_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'x');
 const Y_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'y');
@@ -246,31 +246,52 @@ registerLayerType('GateAnomalyPlot', new LayerType({
     });
 
     const nCells = nS * gateKeys.length;
-    const attributes = {
-      cx: QUAD_CX, cy: QUAD_CY,
-      x0: cells.x0, x1: cells.x1, gate: cells.gate,
-      diff: cells.diff, has_diff: cells.hasDiff, inuse_state: inuseState,
-      isMarker: new Float32Array(nCells),
-    };
-    // Always-present current-sounding marker instance; position/visibility via u_marker* uniforms.
+    const divisors = { x0: 1, x1: 1, gate: 1, diff: 1, has_diff: 1, inuse_state: 1, isMarker: 1 };
     const xdist = toFloat32Array(flightlines.xdist);
-    const instanceCount = appendMarkerInstance(attributes, nCells, {
-      x0: 0, x1: 0, gate: 0, diff: 0, has_diff: 0, inuse_state: 0, isMarker: 1,
-    });
+    const uniforms = {
+      range_decades: parameters.range_decades ?? 0.5,
+      bad_color: parameters.bad_color ?? [0.82, 0.82, 0.82, 1.0],
+      ...markerXUniforms(parameters, xdist),
+    };
 
-    return [{
-      attributes,
-      attributeDivisors: { x0: 1, x1: 1, gate: 1, diff: 1, has_diff: 1, inuse_state: 1, isMarker: 1 },
-      uniforms: {
-        range_decades: parameters.range_decades ?? 0.5,
-        bad_color: parameters.bad_color ?? [0.82, 0.82, 0.82, 1.0],
-        ...markerXUniforms(parameters, xdist),
+    // Data sublayer: the cell instances only (first sublayer → its statics bake). Inherits
+    // parameters.selection, so a lasso mask is exactly nCells — no marker element — which is
+    // what cellEditEntries()'s strict ownership guard checks for.
+    const dataLayer = {
+      attributes: {
+        cx: QUAD_CX, cy: QUAD_CY,
+        x0: cells.x0, x1: cells.x1, gate: cells.gate,
+        diff: cells.diff, has_diff: cells.hasDiff, inuse_state: inuseState,
+        isMarker: new Float32Array(nCells),
       },
+      attributeDivisors: divisors,
+      uniforms,
       domains: cells.domains,
       primitive: 'triangles',
       vertexCount: 6,
-      instanceCount,
-    }];
+      instanceCount: nCells,
+    };
+
+    // Always-present current-sounding marker as its own sublayer: a single instance carrying
+    // isMarker=1, drawn as a thin vertical bar at u_markerX. selection: 'none' keeps it out of
+    // every lasso mask; position/visibility come from the u_marker* uniforms (fast path).
+    const markerLayer = {
+      attributes: {
+        cx: QUAD_CX, cy: QUAD_CY,
+        x0: new Float32Array([0]), x1: new Float32Array([0]), gate: new Float32Array([0]),
+        diff: new Float32Array([0]), has_diff: new Float32Array([0]), inuse_state: new Float32Array([0]),
+        isMarker: new Float32Array([1]),
+      },
+      attributeDivisors: divisors,
+      uniforms,
+      domains: cells.domains,
+      primitive: 'triangles',
+      vertexCount: 6,
+      instanceCount: 1,
+      selection: 'none',
+    };
+
+    return [dataLayer, markerLayer];
   },
 
   // Instances are laid out gate-major (instance = gate*nS + sounding), so the hit instance

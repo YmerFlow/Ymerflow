@@ -295,6 +295,7 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     const plot = new Plot(container, { margin: PLOT_MARGIN });
     plotRef.current = plot;
     addPlot(id, plot, () => saveConfigRef.current());
+    if (typeof window !== 'undefined') { (window.__plots ||= {})[id] = plot; } // DEBUG: Playwright hook
 
     // Show data-space coordinates on mousemove — in this plot's own bar (when shown)
     // and in the shared workspace status bar.
