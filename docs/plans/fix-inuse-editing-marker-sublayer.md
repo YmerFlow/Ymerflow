@@ -47,28 +47,35 @@ right reason* (no marker-aware slicing sprinkled through the edit path). The mar
   `u_marker*` uniforms already live there) and the same `primitive`, so gladly's shared
   per-LayerType draw command and "statics bake from the first sublayer" rule are satisfied.
 
-### Why this needs a gladly change first
+### Why this needed a gladly change first (now shipped)
 
-A sublayer cannot currently opt out of a selection: gladly assigns the selection name from the
-config layer's shared `parameters.selection` to **every** sublayer. If the marker sublayer
-inherited `inuse_brush`, it and the data sublayer would **share one `SelectionColumn`** (keyed
-`(plot data, 'inuse_brush')`) and each would rebuild that column to its own tile layout every
-frame — the marker (rendered last) would leave the column shaped like the marker and wipe out
-the data tiles. So the marker sublayer must carry `selection: 'none'`, which requires the
+Before gladly 0.0.30 a sublayer could not opt out of a selection: gladly assigned the selection
+name from the config layer's shared `parameters.selection` to **every** sublayer. If the marker
+sublayer inherited `inuse_brush`, it and the data sublayer would **share one `SelectionColumn`**
+(keyed `(plot data, 'inuse_brush')`) and each would rebuild that column to its own tile layout
+every frame — the marker (rendered last) would leave the column shaped like the marker and wipe
+out the data tiles. So the marker sublayer must carry `selection: 'none'`, which requires the
 per-sublayer selection hook.
 
-**Prerequisite:** `deps/gladly/docs/plans/per-sublayer-selection-name.md` (publish
-`gladly-plot` 0.0.30). This plan depends on that being shipped and the dependency bumped.
+**Prerequisite — ✅ shipped.** gladly 0.0.30 adds the per-sublayer `selection` override: a
+gpu-layer returned by `createLayer` may set its own `selection` field — `'none'` opts out, a
+name re-points/introduces, absent inherits `parameters.selection`. The per-sublayer value wins
+over `parameters.selection`. See `deps/gladly/docs/extension-api/LayerTypes.md`
+("Selection (opting a sublayer in or out)") and the completed plan
+`deps/gladly/docs/plans/done/per-sublayer-selection-name.md`. The `frontend/package.json` bump
+to `^0.0.30` is done (installed + vite restarted), so this plan is now **unblocked** — only the
+frontend changes (§3, §4) remain.
 
 ## Changes
 
-### 1. gladly (prerequisite, separate plan/repo)
-Per `deps/gladly/docs/plans/per-sublayer-selection-name.md`: honor a per-sublayer `selection`
-field, `'none'` = opt out. Publish `gladly-plot` 0.0.30.
+### 1. gladly (prerequisite) — ✅ done
+Shipped in `gladly-plot` 0.0.30: per-sublayer `selection` field, `'none'` = opt out. See
+`deps/gladly/docs/plans/done/per-sublayer-selection-name.md` and the documented contract in
+`deps/gladly/docs/extension-api/LayerTypes.md`.
 
-### 2. `frontend/package.json`
-Bump `gladly-plot` `^0.0.29` → `^0.0.30`, `npm install`, **restart the vite dev server**
-(dependency changes are not hot-reloaded).
+### 2. `frontend/package.json` — ✅ done
+Bumped `gladly-plot` `^0.0.29` → `^0.0.30`, `npm install` (resolves `gladly-plot@0.0.30`), vite
+dev server restarted (dependency changes are not hot-reloaded).
 
 ### 3. `frontend/src/widgets/PlotView/elements/ChannelPlot.js`
 - Stop pushing the marker tile into the data sublayer's attribute arrays (drop the
