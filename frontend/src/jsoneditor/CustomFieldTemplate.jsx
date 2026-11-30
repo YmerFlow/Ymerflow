@@ -45,7 +45,18 @@ export default function CustomFieldTemplate(props) {
   // displayLabel=false) render their description inline. Surface it as a bubble
   // too, so booleans match every other field.
   const isLeaf = !isObjectOrArray;
-  const showLabel = displayLabel && label && !isObjectOrArray;
+
+  // A union (anyOf/oneOf) that is an *array item* has its selected variant named by
+  // the union's own picker/dropdown, so its field label is redundant. For the
+  // generated pipeline `steps` array that label is the entry-point group name (e.g.
+  // "ymerflow.processing.filters"), leaked once per row. Suppress it — detected
+  // structurally (array-item ids end in `_<index>`), never by matching the string.
+  // A union that is an object *property* (e.g. a scalar-or-mapping param `shallowest`,
+  // id ".._shallowest") keeps its label: there the property name is the only thing
+  // naming the field.
+  const isUnion = !!schema?.anyOf || !!schema?.oneOf;
+  const isArrayItem = /_\d+$/.test(id || '');
+  const showLabel = displayLabel && label && !isObjectOrArray && !(isUnion && isArrayItem);
 
   // Single-row inputs (text, number, dropdown, combobox) put the label and field
   // on one line: "label: <field>". Multi-row widgets (textarea) and checkboxes keep
