@@ -145,17 +145,33 @@ export function inUseDiffReducer(state, action) {
   }
 }
 
-// A pipeline's save point for one dataset: the entry of `steps` whose args name that
-// dataset and carry a `diff` field (a URL, or null when the point has no edit yet).
-// `steps` is swaggerspect's multi=True list of single-key objects { "<step key>": args }.
-// The key differs per library (emerald "Save intermediate results and apply manual edits",
-// ymerflow "save_intermediate_and_apply_diff"), so the match is on the args, never the key.
-// Returns { step, key, args }, or null when nothing matches or `steps` is not a list.
-export function saveIntermediateStep(steps, datasetName) {
+// Both save-point libraries (ymerflow filters/save_point.py, emerald diff.py) mark their
+// manual-edit `diff` parameter with this URL media type. A step is a save point iff its
+// schema declares a `diff` parameter carrying it.
+const MANUAL_EDIT_MEDIA_TYPE = 'application/x-geophysics-xyz-model';
+
+// Whether the step keyed `key` is a save point: its entry in the process type's `steps`
+// schema has a `diff` parameter marked with MANUAL_EDIT_MEDIA_TYPE. `schema` is the process
+// type's JSON schema, whose steps live at properties.steps.items.anyOf, one single-key
+// object per step type { "<step key>": { properties: { diff, ... } } }.
+function stepIsSavePoint(schema, key) {
+  const anyOf = schema?.properties?.steps?.items?.anyOf;
+  if (!Array.isArray(anyOf)) return false;
+  const alt = anyOf.find(a => a?.properties && key in a.properties);
+  return alt?.properties[key]?.properties?.diff?.['x-url-media-type'] === MANUAL_EDIT_MEDIA_TYPE;
+}
+
+// A pipeline's save point for one dataset: the entry of `steps` whose `name` arg is that
+// dataset and whose step type the schema marks a save point (a `diff` parameter carrying
+// MANUAL_EDIT_MEDIA_TYPE). `steps` is swaggerspect's multi=True list of single-key objects
+// { "<step key>": args }; the key differs per library, so the save-point test is on the
+// schema, never the key. Returns { step, key, args }, or null when nothing matches, `steps`
+// is not a list, or `schema` does not mark the step a save point.
+export function saveIntermediateStep(steps, datasetName, schema) {
   if (!Array.isArray(steps)) return null;
   for (const step of steps) {
     const [key, args] = Object.entries(step ?? {})[0] ?? [];
-    if (args && typeof args === 'object' && args.name === datasetName && 'diff' in args) {
+    if (args && typeof args === 'object' && args.name === datasetName && stepIsSavePoint(schema, key)) {
       return { step, key, args };
     }
   }
@@ -192,10 +208,10 @@ export function diffFromColumns(xyz) {
 // replaced, its other args and all other steps untouched. Any other dataset's URL is
 // appended to the process-level `diff` list. The edited version's parameters are not
 // modified.
-export function editedParameters(editedVer, edits) {
+export function editedParameters(editedVer, edits, schema) {
   const params = { ...editedVer.parameters };
   for (const { datasetName, diffUrl } of edits) {
-    const point = saveIntermediateStep(params.steps, datasetName);
+    const point = saveIntermediateStep(params.steps, datasetName, schema);
     if (point) {
       params.steps = params.steps.map(s => s === point.step ? { [point.key]: { ...point.args, diff: diffUrl } } : s);
     } else {
@@ -219,13 +235,13 @@ export function appendDiff(previous, url) {
 // cluster, 1 CPU, 2 Gi, 1 h), and a large dataset re-run in 2 Gi runs out of memory.
 // Fields the version does not have are left to those defaults; deadline_seconds may not
 // be null, so it is then omitted.
-export function editedVersionRequest(proc, editedVer, edits) {
+export function editedVersionRequest(proc, editedVer, edits, schema) {
   const request = {
     id: proc.id,
     name: proc.name,
     type: editedVer.type,
     environment: { id: editedVer.environment?.id },
-    params: editedParameters(editedVer, edits),
+    params: editedParameters(editedVer, edits, schema),
     resource_requests: editedVer.resource_requests ?? null,
     cluster: editedVer.cluster?.id ? { id: editedVer.cluster.id } : null,
   };
@@ -238,8 +254,9 @@ export function editedVersionRequest(proc, editedVer, edits) {
 // Edits saved anywhere else would create a version that re-runs without them.
 // `processTypes` is an environment's process types, keyed by type name.
 export function acceptsEdits(processTypes, editedVer, datasetName) {
-  return saveIntermediateStep(editedVer?.parameters?.steps, datasetName) != null
-    || Boolean(processTypes?.[editedVer?.type]?.schema?.properties?.diff);
+  const schema = processTypes?.[editedVer?.type]?.schema;
+  return saveIntermediateStep(editedVer?.parameters?.steps, datasetName, schema) != null
+    || Boolean(schema?.properties?.diff);
 }
 
 // The columns of one saved diff: apply_idx, the sorted global sounding indices that carry

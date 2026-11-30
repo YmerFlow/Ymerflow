@@ -65,14 +65,14 @@ describe('editedVersionRequest', () => {
   const edits = [{ datasetName: 'processed_data', diffUrl: 'd2' }];
 
   it('keeps the edited version\'s cluster, CPU, memory and deadline', () => {
-    const request = editedVersionRequest(proc, edited, edits);
+    const request = editedVersionRequest(proc, edited, edits, undefined);
     expect(request.cluster).toEqual({ id: 'c2' });
     expect(request.resource_requests).toEqual({ cpu: '16000m', memory: '24Gi', 'ephemeral-storage': '10Gi' });
     expect(request.deadline_seconds).toBe(14400);
   });
 
   it('re-runs the same process, type, environment and parameters with the new diff added', () => {
-    expect(editedVersionRequest(proc, edited, edits)).toEqual({
+    expect(editedVersionRequest(proc, edited, edits, undefined)).toEqual({
       id: 'p1', name: 'Manual cull', type: 'yf_process_tem', environment: { id: 'env1' },
       params: { input_data: 'u0', diff: ['d1', 'd2'] },
       resource_requests: edited.resource_requests, deadline_seconds: 14400, cluster: { id: 'c2' },
@@ -81,7 +81,7 @@ describe('editedVersionRequest', () => {
 
   it('leaves what the version does not have to the server defaults, never sending a null deadline', () => {
     const bare = { type: 'yf_process_tem', environment: { id: 'env1' }, parameters: {} };
-    const request = editedVersionRequest(proc, bare, [{ datasetName: 'processed_data', diffUrl: 'd1' }]);
+    const request = editedVersionRequest(proc, bare, [{ datasetName: 'processed_data', diffUrl: 'd1' }], undefined);
     expect(request.resource_requests).toBe(null);
     expect(request.cluster).toBe(null);
     expect('deadline_seconds' in request).toBe(false);
@@ -93,28 +93,48 @@ const yfPoint = (name, diff) => ({ save_intermediate_and_apply_diff: { name, dif
 const emPoint = (name, diff) => ({ 'Save intermediate results and apply manual edits': { name, diff } });
 const otherStep = { average_soundings: { spacing_m: 20 } };
 
+// A process type's steps schema: each step is a save point iff its schema has a `diff`
+// parameter marked with the manual-edit media type (as both libraries emit it).
+const MODEL_MEDIA = 'application/x-geophysics-xyz-model';
+const savePointStepSchema = (key) => ({ properties: { [key]: { properties: { name: {}, diff: { 'x-url-media-type': MODEL_MEDIA } } } } });
+const plainStepSchema = (key) => ({ properties: { [key]: { properties: {} } } });
+const pipelineSchema = { properties: { steps: { items: { anyOf: [
+  savePointStepSchema('save_intermediate_and_apply_diff'),
+  savePointStepSchema('Save intermediate results and apply manual edits'),
+  plainStepSchema('average_soundings'),
+  plainStepSchema('cull_sparse_soundings'),
+  plainStepSchema('write_intermediate'),
+] } } } };
+
 describe('saveIntermediateStep', () => {
-  it('matches a ymerflow save point by its name and diff field', () => {
+  it('matches a ymerflow save point by its name and the schema marking its step a save point', () => {
     const steps = [otherStep, yfPoint('raw_edited', 'u1'), yfPoint('averaged_edited', null)];
-    const match = saveIntermediateStep(steps, 'raw_edited');
+    const match = saveIntermediateStep(steps, 'raw_edited', pipelineSchema);
     expect(match.step).toBe(steps[1]);
     expect(match.key).toBe('save_intermediate_and_apply_diff');
     expect(match.args).toEqual({ name: 'raw_edited', diff: 'u1' });
-    expect(saveIntermediateStep(steps, 'averaged_edited').args.diff).toBe(null);
+    expect(saveIntermediateStep(steps, 'averaged_edited', pipelineSchema).args.diff).toBe(null);
   });
 
   it('matches an emerald save point under its human-readable key', () => {
     const steps = [otherStep, emPoint('raw_edited', null)];
-    const match = saveIntermediateStep(steps, 'raw_edited');
+    const match = saveIntermediateStep(steps, 'raw_edited', pipelineSchema);
     expect(match.step).toBe(steps[1]);
     expect(match.key).toBe('Save intermediate results and apply manual edits');
   });
 
-  it('is null for another name, a step with no diff field, or no list of steps', () => {
-    expect(saveIntermediateStep([yfPoint('raw_edited', 'u1')], 'processed_data')).toBe(null);
-    expect(saveIntermediateStep([{ write_intermediate: { name: 'raw_edited' } }], 'raw_edited')).toBe(null);
-    expect(saveIntermediateStep(undefined, 'raw_edited')).toBe(null);
-    expect(saveIntermediateStep({ save_intermediate_and_apply_diff: { name: 'raw_edited', diff: null } }, 'raw_edited')).toBe(null);
+  it('matches a save point before its first edit, when its args carry no diff key', () => {
+    const steps = [{ save_intermediate_and_apply_diff: { name: 'raw_edited' } }];
+    expect('diff' in steps[0].save_intermediate_and_apply_diff).toBe(false);
+    expect(saveIntermediateStep(steps, 'raw_edited', pipelineSchema).step).toBe(steps[0]);
+  });
+
+  it('is null for another name, a step the schema does not mark a save point, no schema, or no list', () => {
+    expect(saveIntermediateStep([yfPoint('raw_edited', 'u1')], 'processed_data', pipelineSchema)).toBe(null);
+    expect(saveIntermediateStep([{ write_intermediate: { name: 'raw_edited' } }], 'raw_edited', pipelineSchema)).toBe(null);
+    expect(saveIntermediateStep([yfPoint('raw_edited', 'u1')], 'raw_edited', undefined)).toBe(null);
+    expect(saveIntermediateStep(undefined, 'raw_edited', pipelineSchema)).toBe(null);
+    expect(saveIntermediateStep({ save_intermediate_and_apply_diff: { name: 'raw_edited', diff: null } }, 'raw_edited', pipelineSchema)).toBe(null);
   });
 });
 
@@ -168,7 +188,7 @@ describe('editedParameters', () => {
   it('replaces the matching save point\'s diff and leaves everything else as it was', () => {
     const ver = pipeline();
     const before = structuredClone(ver);
-    const params = editedParameters(ver, [{ datasetName: 'raw_edited', diffUrl: 'new1' }]);
+    const params = editedParameters(ver, [{ datasetName: 'raw_edited', diffUrl: 'new1' }], pipelineSchema);
     expect(params).toEqual({
       input_data: 'u0',
       steps: [otherStep, yfPoint('raw_edited', 'new1'), { cull_sparse_soundings: { min_gates: 3 } }, yfPoint('averaged_edited', 'old2')],
@@ -181,26 +201,26 @@ describe('editedParameters', () => {
     const params = editedParameters(pipeline(), [
       { datasetName: 'raw_edited', diffUrl: 'new1' },
       { datasetName: 'averaged_edited', diffUrl: null },
-    ]);
+    ], pipelineSchema);
     expect(params.steps[1]).toEqual(yfPoint('raw_edited', 'new1'));
     expect(params.steps[3]).toEqual(yfPoint('averaged_edited', null));
   });
 
   it('replaces, not appends, on a second save of the same save point', () => {
-    const first = { ...pipeline(), parameters: editedParameters(pipeline(), [{ datasetName: 'raw_edited', diffUrl: 'new1' }]) };
-    const second = editedParameters(first, [{ datasetName: 'raw_edited', diffUrl: 'new2' }]);
+    const first = { ...pipeline(), parameters: editedParameters(pipeline(), [{ datasetName: 'raw_edited', diffUrl: 'new1' }], pipelineSchema) };
+    const second = editedParameters(first, [{ datasetName: 'raw_edited', diffUrl: 'new2' }], pipelineSchema);
     expect(second.steps[1]).toEqual(yfPoint('raw_edited', 'new2'));
   });
 
   it('sets an emerald save point the same way, keeping its other args', () => {
     const ver = { type: 'process_tem', parameters: { steps: [{ 'Save intermediate results and apply manual edits': { name: 'raw_edited', diff: null, extra: 1 } }] } };
-    expect(editedParameters(ver, [{ datasetName: 'raw_edited', diffUrl: 'new1' }]).steps[0])
+    expect(editedParameters(ver, [{ datasetName: 'raw_edited', diffUrl: 'new1' }], pipelineSchema).steps[0])
       .toEqual({ 'Save intermediate results and apply manual edits': { name: 'raw_edited', diff: 'new1', extra: 1 } });
   });
 
   it('appends to the process-level diff list when the dataset has no save point', () => {
     const ver = { type: 'apply_manual_edits', parameters: { input_data: 'u0', diff: ['d1'] } };
-    const params = editedParameters(ver, [{ datasetName: 'processed_data', diffUrl: 'd2' }]);
+    const params = editedParameters(ver, [{ datasetName: 'processed_data', diffUrl: 'd2' }], undefined);
     expect(params).toEqual({ input_data: 'u0', diff: ['d1', 'd2'] });
     expect(ver.parameters.diff).toEqual(['d1']);
   });
@@ -209,7 +229,7 @@ describe('editedParameters', () => {
 describe('acceptsEdits', () => {
   const types = {
     apply_manual_edits: { schema: { properties: { input_data: {}, diff: {} } } },
-    process_tem: { schema: { properties: { input_data: {}, steps: {} } } },
+    process_tem: { schema: { properties: { input_data: {}, steps: pipelineSchema.properties.steps } } },
   };
   const pipelineVer = { type: 'process_tem', parameters: { steps: [otherStep, emPoint('raw_edited', null)] } };
 

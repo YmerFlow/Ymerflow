@@ -300,7 +300,21 @@ export function ProcessProvider({ children }) {
     // A Save, or the path naming another version, while this loaded makes it stale.
     const stale = () => loadedEditsRef.current.get(path) !== loadedFor;
 
-    const point = saveIntermediateStep(target.versionObj.parameters?.steps, target.datasetName);
+    // The process type schema tells saveIntermediateStep which step is a save point.
+    let processTypes;
+    try {
+      processTypes = await fetchEnvironmentProcessTypes(queryClient, target.versionObj.environment?.id);
+    } catch (e) {
+      if (stale()) return;
+      console.error(`Failed to load process types for ${path}:`, e);
+      loadStatusRef.current.set(path, 'failed');
+      addMessage({ level: 'danger', message: `The process types for "${path}" could not be loaded (${e.message}), so its saved edit is not shown and edits on that plot cannot be saved. Reload the page to try again.` });
+      return;
+    }
+    if (stale()) return;
+    const schema = processTypes?.[target.versionObj.type]?.schema;
+
+    const point = saveIntermediateStep(target.versionObj.parameters?.steps, target.datasetName, schema);
     let diff = {};
     if (point?.args.diff) {
       loadStatusRef.current.set(path, 'loading');
@@ -317,7 +331,7 @@ export function ProcessProvider({ children }) {
       loadStatusRef.current.delete(path);
     }
     dispatchInUseDiff({ type: 'LOAD', datasetName: path, diff });
-  }, [activeProcess, processes, addMessage]);
+  }, [activeProcess, processes, addMessage, queryClient]);
 
   const saveAllDiffs = useCallback(async () => {
     // Only paths changed since their save point's edit loaded, or edited from scratch:
@@ -370,6 +384,8 @@ export function ProcessProvider({ children }) {
         notSaved(datasetPath, `${editedVer.type} has no edit point for "${datasetName}", so a re-run would drop the edits`);
         continue;
       }
+      const schema = processTypes?.[editedVer.type]?.schema;
+      group.schema = schema;
 
       const datasetDiff = diffs[datasetPath] ?? {};
       let diffUrl = null;
@@ -394,7 +410,7 @@ export function ProcessProvider({ children }) {
           notSaved(datasetPath, `the upload failed (${e.message})`);
           continue;
         }
-      } else if (!saveIntermediateStep(editedVer.parameters?.steps, datasetName)?.args.diff) {
+      } else if (!saveIntermediateStep(editedVer.parameters?.steps, datasetName, schema)?.args.diff) {
         // Emptied, and no saved edit to remove: nothing to write.
         saved.push(datasetPath);
         continue;
@@ -407,10 +423,10 @@ export function ProcessProvider({ children }) {
     }
 
     let created = false;
-    for (const { proc, editedVer, edits, paths } of groups.values()) {
+    for (const { proc, editedVer, edits, paths, schema } of groups.values()) {
       try {
         await createProcess.mutateAsync({
-          proc: editedVersionRequest(proc, editedVer, edits),
+          proc: editedVersionRequest(proc, editedVer, edits, schema),
           projectId: currentProject,
         });
         saved.push(...paths);
