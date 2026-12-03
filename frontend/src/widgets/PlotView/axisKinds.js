@@ -11,7 +11,7 @@
 // reconcileAxes() runs before gladly does: on a changed kind it keeps what the user chose, a
 // typed title and the visibility toggles, and drops the rest as gladly would.
 
-import { getAxisQuantityKind, getLayerType } from 'gladly-plot';
+import { getAxisQuantityKind, getLayerType, getRegisteredLayerTypes } from 'gladly-plot';
 
 // Axis keys that are the user's choice and mean the same for any quantity kind.
 const KEPT_KEYS = ['visible', 'tickLabelsVisible', 'titleVisible'];
@@ -70,13 +70,15 @@ export function reconcileAxes(axes, slotKinds, kindLabel) {
  */
 export function layerSlotKinds(layers, data) {
   const kinds = {};
+  // getLayerType() throws for a type that is not registered (a saved layer of a retired type);
+  // gladly reports and skips such a layer itself, so it is skipped here too.
+  const registered = new Set(getRegisteredLayerTypes());
   for (const spec of layers ?? []) {
     const [type, params] = Object.entries(spec ?? {}).find(([, v]) => v != null) ?? [];
-    const layerType = type && getLayerType(type);
-    if (!layerType) continue;
+    if (!registered.has(type)) continue;
     let ac;
     try {
-      ac = layerType.resolveAxisConfig(params, data);
+      ac = getLayerType(type).resolveAxisConfig(params, data);
     } catch (e) {
       // gladly reports the same failure when it builds the layer; leave its axes to gladly.
       console.error(`[PlotView] could not resolve the axes of layer ${type}:`, e);

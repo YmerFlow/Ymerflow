@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  formatGateList, gatesWithoutInUse, gexDefaultHiddenGates, hiddenGateKeys, parseGateList,
+  formatGateList, gatesWithoutInUse, gexDefaultHiddenGates, hiddenGateKeys, parseGateList, withLayoutConfigs,
 } from './hiddenGates.js';
 
 describe('parseGateList', () => {
@@ -102,5 +102,29 @@ describe('gatesWithoutInUse', () => {
   it('finds none without InUse flags or without the channel', () => {
     expect([...gatesWithoutInUse(dataset, 'Ch02', null)]).toEqual([]);
     expect([...gatesWithoutInUse(undefined, 'Ch01', null)]).toEqual([]);
+  });
+});
+
+describe('withLayoutConfigs', () => {
+  // Two plot panes side by side in a grid, as in a workspace with a profile and a sounding plot.
+  const tree = {
+    id: 'root', widget: 'HorizontalSplit', children: [
+      { id: 'grid', widget: 'Grid', children: [
+        { id: 'profile', widget: 'PlotView', layoutConfig: { layers: [1] } },
+        { id: 'sounding', widget: 'PlotView', layoutConfig: { layers: [2] } },
+      ] },
+      { id: 'editor', widget: 'InUseEditor' },
+    ],
+  };
+
+  it('replaces the configs of several panes in one new tree', () => {
+    const out = withLayoutConfigs(tree, new Map([['profile', { layers: ['a'] }], ['sounding', { layers: ['b'] }]]));
+    expect(out.children[0].children.map(n => n.layoutConfig)).toEqual([{ layers: ['a'] }, { layers: ['b'] }]);
+    expect(out.children[1]).toBe(tree.children[1]);           // an untouched branch keeps its identity
+    expect(tree.children[0].children[0].layoutConfig).toEqual({ layers: [1] });   // the input is not changed
+  });
+
+  it('returns the same tree when no id matches', () => {
+    expect(withLayoutConfigs(tree, new Map([['other', {}]]))).toBe(tree);
   });
 });

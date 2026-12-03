@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 
-// reconcileAxes is pure; the module only imports gladly for the helpers around it.
-vi.mock('gladly-plot', () => ({
-  getAxisQuantityKind: (name) => ({ label: name }),
-  getLayerType: () => undefined,
-}));
-import { reconcileAxes } from './axisKinds.js';
+// A registry with one layer type, which puts a kind on yaxis_left from its parameters; getLayerType
+// throws for any other type, as gladly's does.
+vi.mock('gladly-plot', () => {
+  const types = {
+    Profile: { resolveAxisConfig: (p) => ({ yAxis: 'yaxis_left', yAxisQuantityKind: p.kind }) },
+  };
+  return {
+    getAxisQuantityKind: (name) => ({ label: name }),
+    getRegisteredLayerTypes: () => Object.keys(types),
+    getLayerType: (name) => { if (!types[name]) throw new Error(`Layer type '${name}' not registered`); return types[name]; },
+  };
+});
+import { layerSlotKinds, reconcileAxes } from './axisKinds.js';
 
 const kindLabel = (kind) => ({ epsg_3857_y: 'EPSG:3857 Y', xdist_m: 'Distance (m)' }[kind] ?? kind);
 
@@ -36,5 +43,17 @@ describe('reconcileAxes', () => {
     };
     const out = reconcileAxes(axes, { xaxis_bottom: 'xdist_m', yaxis_left: 'tx_altitude_m' }, kindLabel);
     expect(out).toBe(axes);
+  });
+});
+
+describe('layerSlotKinds', () => {
+  it('takes the first kind a layer puts on each slot', () => {
+    const layers = [{ Profile: { kind: 'tx_altitude_m' } }, { Profile: { kind: 'power_line_noise' } }];
+    expect(layerSlotKinds(layers, null)).toEqual({ yaxis_left: 'tx_altitude_m' });
+  });
+
+  it('skips a saved layer of a type that is not registered, without throwing', () => {
+    const layers = [{ RetiredMarker: {} }, { Profile: { kind: 'xdist_m' } }];
+    expect(layerSlotKinds(layers, null)).toEqual({ yaxis_left: 'xdist_m' });
   });
 });

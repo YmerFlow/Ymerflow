@@ -161,6 +161,30 @@ export function gatesWithoutInUse(dataset, channel, channelDiff) {
   return result;
 }
 
+/**
+ * A layout tree with the `layoutConfig` of some nodes replaced, all in one new tree.
+ *
+ * Parameters
+ * ----------
+ * node : object
+ *     A flexout layout node (`id`, `widget`, `layoutConfig`, `children`).
+ * configsById : Map<string, object>
+ *     The new `layoutConfig` of each node to change, by node id.
+ *
+ * Returns
+ * -------
+ * object
+ *     The tree with those nodes' `layoutConfig` replaced; unchanged branches keep their
+ *     identity.
+ */
+export function withLayoutConfigs(node, configsById) {
+  if (!node || typeof node !== 'object') return node;
+  if (configsById.has(node.id)) return { ...node, layoutConfig: configsById.get(node.id) };
+  if (!Array.isArray(node.children)) return node;
+  const children = node.children.map(child => withLayoutConfigs(child, configsById));
+  return children.some((c, i) => c !== node.children[i]) ? { ...node, children } : node;
+}
+
 // The layer-schema entry every gate layer adds. No default, on purpose: an absent parameter
 // is what selects the GEX default, and a default would fill it in.
 export const hiddenGatesSchema = {
