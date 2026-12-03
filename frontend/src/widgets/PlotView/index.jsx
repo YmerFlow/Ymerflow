@@ -8,6 +8,7 @@ import { getKeys, resolveDataPath } from './colorUtils.js';
 import { nearestSoundingByXdist, soundingParamName } from './soundingMatch.js';
 import { cellEditEntries, segmentEditEntries } from './inUseEdits.js';
 import { addPinnedData, loadPinnedData, pinnedEntries } from './pinnedDatasets.js';
+import { clearSavedElevationRange } from './modelDepth.js';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useSearchDatasets } from '../../datamodel/useQueries';
 import { useDatasetDrop } from '../../dnd/datasetDnd';
@@ -504,12 +505,17 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     const plot = plotRef.current;
     if (!plot || datasetsLoading || dataLoading) return;
 
+    // A 1D model layer saved without y_axis drew elevation; it now draws depth, so its saved
+    // vertical range and title are cleared once and the layer marked depth (modelDepth.js). The
+    // write-back after the update below persists that, so it happens only on the first load.
+    const loadedConfig = clearSavedElevationRange(config);
+
     // rjsf's anyOf merging can leave multiple layer-type keys in one layer spec;
     // gladly iterates all keys so we keep only the first non-null one per spec.
     const sanitizedConfig = {
-      ...config,
-      interactions: { ...config.interactions, lasso: true },
-      layers: (config.layers || []).map(spec => {
+      ...loadedConfig,
+      interactions: { ...loadedConfig.interactions, lasso: true },
+      layers: (loadedConfig.layers || []).map(spec => {
         if (!spec || typeof spec !== 'object') return spec;
         const validEntries = Object.entries(spec).filter(([, v]) => v != null);
         let cleanSpec = validEntries.length <= 1 ? spec : Object.fromEntries([validEntries[0]]);

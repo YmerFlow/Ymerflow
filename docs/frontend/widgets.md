@@ -375,6 +375,17 @@ The frontend owns the whole workspace-layout JSON Schema and builds it in one pl
 - `frontend/src/widgets/PlotView/elements/FlightlinePlot.js`
 - `frontend/src/widgets/PlotView/elements/ResistivityCurtain.js`
 
+#### 1D model plot
+
+`SoundingResistivityPlot` draws the model as staircases, resistivity on a log x axis against depth below ground on y, read straight from the model's `dep_top` and `dep_bot`, so no topography column is needed. The depth axis (`depth_m`) runs downward, 0 at the top, from a fixed starting window of 600 m to 0. Every sounding is drawn as a translucent ensemble filtered by distance along line, and the current sounding on top; both follow the same setting.
+
+| Parameter | Default | |
+|---|---|---|
+| `y_axis` | `depth` | `depth`, or `elevation` for topography minus depth (quantity kind `elevation_m`, starting window from the topography down 600 m) |
+| `topo_column` | `topo` | topography column [m], for `elevation` only; falls back to `Topography`, `topo`, `elevation` |
+
+A pane saved before depth was the default drew elevation, and may hold a saved elevation range that shows nothing on a depth axis. So as a pane loads, a `SoundingResistivityPlot` with no `y_axis` is set to `y_axis: 'depth'` and its vertical axis loses its saved range, stored quantity kind and title, once (`frontend/src/widgets/PlotView/modelDepth.js`); the change goes out with the workspace's next save. The title goes too because, until now, that axis could only show elevation, so any title on it was written for elevation. The visibility toggles stay. A depth axis links only with other depth axes, not with an elevation curtain beside it.
+
 #### In-use editing layers
 
 Two layer types edit a dataset's in-use flags with the InUse Editor: `ChannelPlot`, the gate profiles along the line, and `GateAnomalyPlot`, a gate-by-distance section. With `inUseMode: true`, a Shift+drag lasso in either one applies the InUse Editor's current action (Enable / Disable / Clear) to the selected soundings and gates.
