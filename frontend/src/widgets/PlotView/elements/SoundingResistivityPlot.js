@@ -10,9 +10,11 @@ import { RenderedColumn, renderPackedColumn } from './soundingGeomColumn.js';
 const X_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'x');
 const Y_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'y');
 
-// 1D resistivity-depth staircase (resistivity on a log x, elevation = topo − depth on y). The
-// staircase geometry is STATIC once built, so it is baked ONCE per rebuild on the GPU into two
-// flat columns — resistivity_x and elevation_y, each nVert·nS long — instead of being
+// 1D resistivity-depth staircase: resistivity on a log x, and on y the depth below ground
+// (y_axis 'depth', the default, increasing downward) or the elevation, topo − depth (y_axis
+// 'elevation'). The staircase geometry is STATIC once built, so it is baked ONCE per rebuild on
+// the GPU into two flat columns — resistivity_x and elevation_y (the y value either way), each
+// nVert·nS long — instead of being
 // reconstructed in the vertex shader every frame (the old ~500 ms current-sounding cost; see
 // docs/plans/done/sounding-ensemble-perf-rethink.md). The per-frame vertex shader then only
 // projects those columns and applies the cheap offscreen culls. Two sublayers are drawn:
@@ -40,7 +42,8 @@ function buildTopology(nLayers) {
 // GPU bake body: `float geomAt(int i)` for one output vertex i. Derives (v, sounding) from i via
 // the shared index map, gathers (layerIdx, isBot) from the uploaded topology, and emits one of
 // three columns by uWhich: resistivity_x (0, the sanitised rho gather — NaN/≤0 is culled in the
-// draw shader), elevation_y (1, topo − depth), or the per-vertex xdist/fval (2, a per-sounding
+// draw shader), elevation_y (1, topo − depth, or the depth itself [m] when uDepth is 1), or the
+// per-vertex xdist/fval (2, a per-sounding
 // gather feeding the ensemble filter). Raw rho/dep are uploaded untouched; `san` maps any
 // non-finite (NaN/Inf) to a canonical NaN here on the GPU, so the CPU marshalling copy does zero
 // processing. The halfspace (last layer) is the only non-finite dep_bot, so its "previous finite
@@ -70,7 +73,8 @@ const GEOM_BODY = `
         dep = dtop + 50.0;
       }
     }
-    return san(sampleColumn(topoTex, float(s))) - dep;   // elevation_y
+    if (uDepth == 1) return dep;                         // depth below ground [m]
+    return san(sampleColumn(topoTex, float(s))) - dep;   // elevation [m]
   }`;
 
 // One shader for both sublayers (gladly compiles a single program per layer type); u_ensemble
@@ -81,7 +85,7 @@ const GEOM_BODY = `
 const VERT = `#version 300 es
   precision mediump float;
   in float resistivity_x;   // GPU-precomputed x (data space); NaN/≤0 → culled
-  in float elevation_y;     // GPU-precomputed y (data space)
+  in float elevation_y;     // GPU-precomputed y (data space): depth or elevation [m]
   in float fval;            // GPU-precomputed per-vertex xdist (the filtered quantity)
   uniform float u_ensemble;
   uniform float u_currentSounding;
@@ -121,11 +125,13 @@ const FRAG = `#version 300 es
 registerLayerType('SoundingResistivityPlot', new LayerType({
   name: 'SoundingResistivityPlot',
 
+  // Depth unless the layer asks for elevation (an absent y_axis is depth, see PlotView's
+  // one-time clear of a saved elevation range).
   getAxisConfig: (parameters) => ({
     xAxis: parameters.xAxis ?? 'xaxis_bottom',
     xAxisQuantityKind: 'resistivity',
     yAxis: parameters.yAxis ?? 'yaxis_left',
-    yAxisQuantityKind: 'elevation_m',
+    yAxisQuantityKind: parameters.y_axis === 'elevation' ? 'elevation_m' : 'depth_m',
   }),
 
   vert: VERT,
@@ -140,7 +146,13 @@ registerLayerType('SoundingResistivityPlot', new LayerType({
     type: 'object',
     properties: {
       dataset:     { type: 'string', 'x-format': 'datasetPath', 'x-target-mediatypes': [['application/x-aarhusxyz-model-msgpack'], ['application/x-aarhusxyz-msgpack']] },
-      topo_column: { type: 'string', default: 'topo' },
+      y_axis: {
+        type: 'string',
+        enum: ['depth', 'elevation'],
+        default: 'depth',
+        description: 'Vertical axis: depth below ground [m], increasing downward, or elevation [m] (topography minus depth)',
+      },
+      topo_column: { type: 'string', default: 'topo', description: 'Topography column [m], used for elevation only' },
       color: {
         type: 'string',
         default: '#000000',
@@ -220,10 +232,13 @@ registerLayerType('SoundingResistivityPlot', new LayerType({
     // derived by scanning the model. Resistivity is a fixed log window: inversion models carry
     // physically meaningless 1e±19/1e22 Ωm extremes that a data-driven min/max would collapse the
     // log axis around. Elevation hangs a fixed depth span below the topography.
-    const DEPTH_SPAN = 600;   // m shown below the lowest topography by default
+    // Depth is a fixed window from DEPTH_SPAN down to 0 m, reported high-to-low so gladly draws
+    // the axis running downward: 0 at the top, depth increasing down.
+    const DEPTH_SPAN = 600;   // m shown below the ground (or the lowest topography) by default
+    const useDepth = parameters.y_axis !== 'elevation';
     const domains = {
       resistivity: [1, 5000],
-      elevation_m: [minTopo - DEPTH_SPAN, maxTopo],
+      ...(useDepth ? { depth_m: [DEPTH_SPAN, 0] } : { elevation_m: [minTopo - DEPTH_SPAN, maxTopo] }),
       xdist_m: ensembleXdistDomain(fvalPerS),
     };
 
@@ -245,7 +260,7 @@ registerLayerType('SoundingResistivityPlot', new LayerType({
       isBotTex:    new ArrayColumn(isBot).toTexture(regl)[0],
     };
     const bakeColumn = (which) => new RenderedColumn(
-      (rg) => renderPackedColumn(rg, N, samplers, { uNVert: nVert, uNS: nS, uWhich: which }, GEOM_BODY)
+      (rg) => renderPackedColumn(rg, N, samplers, { uNVert: nVert, uNS: nS, uWhich: which, uDepth: useDepth ? 1 : 0 }, GEOM_BODY)
     ).createColumn(regl, {}, plot);
     const resistivityX = await bakeColumn(0);
     const elevationY   = await bakeColumn(1);
