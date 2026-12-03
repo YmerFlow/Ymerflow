@@ -1,6 +1,6 @@
 # PlotView: hidden gates, in-use state in the sounding plot, axes in their curve's color, a range per moment, and depth in the 1D model plot
 
-**State:** every question decided 2026-12-02; ready to commit
+**State:** every question decided 2026-12-02; part B revised 2026-12-03 for the cloud of all soundings (B1a)
 **Labels:** enhancement, frontend, gladly
 **Tracking:** Part of YmerFlow/ymerflow-business#191 (hidden gates), YmerFlow/ymerflow-business#192 (sounding plot in-use state and editing), YmerFlow/ymerflow-business#193 (axis colors and titles), YmerFlow/ymerflow-business#194 (a range per moment), YmerFlow/ymerflow-business#200 (depth in the 1D model plot)
 
@@ -117,7 +117,18 @@ Decided 2026-12-02: b, for `ChannelPlot`. Its build already visits every value, 
 | a | the profile's four states on the dots and the segments: the layer's color in use, green enabled by hand, grey not in use, red disabled by hand; a segment takes the worse end | one legend for both plots; the dip segments turn grey | the curve stays joined through grey gates |
 | b | the line joins in-use gates only; not-in-use gates are grey dots with no line | the decay curve reads cleanly | an enabled-by-hand gate and its neighbors look different from the profile |
 
-Decided 2026-12-02: a, for one convention across the editing plots. The states apply to the current sounding drawn on top; the ensemble of all soundings behind it stays as it is.
+Decided 2026-12-02: a, for one convention across the editing plots. The states apply to the current sounding and the chosen soundings (B2) drawn on top.
+
+#### B1a. The cloud of all soundings, error bars and the range (decided 2026-12-03)
+
+Since this plan was first written, both sounding plots draw every sounding of the part behind the current one as a translucent cloud, red by default (`done/sounding-ensemble-heatmap.md`). Red already means "disabled by hand" in the in-use colors, so the cloud and the edit states had to be fitted together.
+
+- The cloud's default color becomes a light blue (`ensembleColor`), so red keeps meaning "disabled by hand" and the four states read clearly on top of it.
+- The cloud draws in-use values only: not-in-use and hand-disabled values drop out of it, pending edits included, so it shows the data that goes into the inversion. An edit updates it at once through the GPU edit texture (see Design), with no rebuild.
+- Every chosen sounding and the current one are drawn as segments and dots, with error bars from the dataset's per-gate uncertainty (`STD_Ch0n`, relative): a vertical bar from value × (1 - STD) to value × (1 + STD) at each dot, clipped above zero on the log axis. The cloud has none.
+- The starting |dB/dt| range is the range of in-use values over the part, one pass at build, linked with the same moment's profile through its link group (D1). It replaces the fixed 1e-12 to 1e-6 window, and works in whatever unit the data is stored in.
+
+Not in this plan: the registered label of the |dB/dt| quantity kind says "(pT)", which matches neither the delivered nor the SI units. Stored data is moving to SI, and the label should follow that change.
 
 #### B2. Which gestures edit gates in the sounding plot, and which soundings it shows (decided)
 
@@ -258,17 +269,31 @@ Part A:
 - `ChannelPlot` keeps one tile per gate, so the tile-to-gate mapping of the edit path holds, and gives a hidden gate's vertices `NaN`, which the shader already drops. A hidden gate is neither drawn nor selected.
 - `GateAnomalyPlot` drops a hidden gate's cells the same way and narrows its gate axis to the shown gates.
 - `SoundingPlot` drops a hidden gate's vertices in its shader, through a per-gate mask beside its values, in the ensemble and the current sounding alike.
-- Range (A5): `ChannelPlot` reports a |dB/dt| range over the in-use values of its shown gates, pending edits included, so a cull can narrow it.
+- Range (A5): `ChannelPlot` reports a |dB/dt| range over the in-use values of its shown gates, pending edits included, when it builds. Once the GPU edit path lands (part B), an edit no longer rebuilds, so a cull narrows the range at the next build or Reset view.
 - The right-click menu gets a "Gates" section for a plot holding one of these layers: a checkbox for every gate of the layer's channel, ticked for shown, written to `hidden_gates` and persisted like the status-bar toggle. A moment can have 30 to 40 gates, so the boxes sit in a compact grid, ten to a row, each labeled with its gate key, with "All", "None" and "GEX default" beside them. A gate with no in-use sounding in the part has a grey label, so a moment's unused early gates are easy to find. A change applies at once, without closing the menu. A pane with two such layers gets one grid per layer, titled by channel.
 
 Part B:
 
-- `SoundingPlot` gets `inUseMode` and `selection`, like the editing layers. It uploads the in-use state, the dataset's InUse flags with pending edits on top, as a second nD column beside the values, read through the same current-sounding uniform, and draws the four states on its current-sounding segments and dots (B1). An edit rebuilds the layer, as it does for the other editing layers.
+- Speed (2026-12-03). Rebuilding a layer on every edit already costs about a second in the profile (`inuse-flag-editor-gpu.md`), and the sounding plot's cloud holds every sounding of the part, so part B must not rebuild on an edit. It builds on that GPU edit plan: pending edits live in a GPU texture (`DiffColumn`) that the shaders read, and an edit only writes texels and schedules a render. `SoundingPlot` reads the dataset's InUse flags and the same edit texture at (sounding, gate) to draw the four states on the chosen curves and to drop not-in-use values from the cloud (B1a). That GPU edit path lands first, built by that plan's author (decided 2026-12-03), to the needs listed below.
+- `SoundingPlot` gets `inUseMode` and a selection of its own (`inuse_sounding`), never the profile's `inuse_brush`: gladly links same-named selections across plots and copies their masks, which would push the profile's large mask into the sounding plot on every lasso.
 - The sounding set (B2): `ProcessContext` keeps a list of selected soundings beside the current one (the last one chosen), not saved, as the current sounding is not. A plain click in the profile sets it to one sounding; Alt+click adds or removes one; Alt+drag adds a distance range (B2a), up to 50. `PlotView` passes the set to the profile's marker sublayer and to `SoundingPlot` the way it passes the current sounding, so changing it is a uniform or small-column update with no rebuild, as on the fast path.
-- `SoundingPlot` draws one curve per sounding in the set, segments and dots, in the in-use states; with one sounding it looks as today.
+- `SoundingPlot` draws one curve per sounding in the set, segments, dots and error bars, in the in-use states; with one sounding it looks as today. The set (at most 50) reaches the shader as a short uniform array beside `u_currentSounding`, so changing it rebuilds nothing.
 - Only the dots take the selection: the ensemble and segment sublayers set `selection: 'none'`, as the profile's marker does. `PlotView` adds `SoundingPlot` to the editing layer types, and a new `gateEditEntries(mask, gateKeys, soundingSet, applyIdx)` in `inUseEdits.js` maps a mask of one value per dot (sounding in the set, gate) to entries (B3), with a vitest. Entries go through `applyInMemoryEdit` (B4).
 - The band width reaches only plots whose x axis is distance; the others get 0.
 - gladly: `ZoomController` leaves a left drag with Alt held alone, so Alt+drag can choose soundings instead of panning (B2a b). This one line goes in the gladly PR of step 4, and Alt+drag waits for that release; Alt+click does not.
+
+#### What part B needs from the GPU edit path
+
+`inuse-flag-editor-gpu.md` as drafted keeps one edit texture per profile tile, in the profile's own vertex layout, held by the PlotView that draws it. That serves the profile alone. Part B, the anomaly section and the cloud need the following from it:
+
+1. One edit grid per dataset path and channel, covering the part on screen: nSoundings by nGates, indexed by (sounding, gate key), each cell holding no override, enabled or disabled. Each layer maps its own geometry to grid cells: a profile vertex to its sounding and gate, an anomaly cell likewise, a sounding-plot vertex directly. This is the same grid shape the cloud's deferred selection-dimming describes (`done/sounding-ensemble-heatmap.md`), so one grid can serve both.
+2. Shared by every plot in the workspace that draws that dataset and channel, so an edit made in any of them shows in all of them in the same frame. It cannot live in one PlotView's ref.
+3. Written from any editing plot's selection: a lasso over profile segments, over anomaly cells, or over sounding-plot dots, each mapped to grid cells. Undo, Clear and the editor's three actions work the same from all of them.
+4. No layer rebuild on an edit, in any plot: texel writes and a render only. Target: an edit on a line of about 10,000 soundings by 40 gates shows within a frame or two.
+5. The dataset's own InUse flags as a second grid of the same shape, uploaded once, so a shader works out the four states, and whether a value is in use, from the two grids alone.
+6. Save, the edit count and the saved diff format unchanged: Save still writes one diff per dataset, keyed by global sounding index through `apply_idx`, and the InUse editor's counts stay right.
+
+A range that follows in-use values (A5, B1a) is worked out when a layer builds. With no rebuild on an edit, a cull moves it at the next build or Reset view, not at once.
 
 Part C:
 
@@ -290,11 +315,11 @@ Docs: the user guide's PlotView and InUse editor sections (hidden gates, choosin
 
 ## Implementation
 
-Steps 1 to 3 need no gladly change and can go in any order; only step 3's Alt+drag waits for step 4's release.
+Steps 1 to 3 need no gladly change and can go in any order; only step 3's Alt+drag waits for step 4's release. Step 3 also waits for the GPU edit path (`inuse-flag-editor-gpu.md`).
 
 1. Ymerflow, one PR, closing YmerFlow/ymerflow-business#191: part A, C5's titles and the dropped typed labels. Checked in the running app: a new workspace hides each channel's GEX initial gates with nothing set; ticking a gate in one pane changes every pane of that channel and leaves the other channel alone; "GEX default" restores the start; the range follows; editing still works on the shown gates; Save and reload keep the setting; the two-axis pane shows its typed titles.
 2. Ymerflow, one PR, closing YmerFlow/ymerflow-business#200: depth in the 1D model plot. Checked in the running app: a new 1D model pane reads depth, 0 at the top and increasing downward, ensemble and current sounding alike; a pane saved with an elevation range opens on the depth window; `y_axis: 'elevation'` still draws elevation.
-3. Ymerflow, one PR, closing YmerFlow/ymerflow-business#192: part B. Checked in the running app: the four states on a sounding with not-in-use early gates; Alt+click several soundings in the profile, each drawn in the sounding plot with a marker in the profile; a plain click clears the set; each shape with Enable, Disable and Clear edits the chosen gates of every shown sounding and no other; the edit shows in the profile at once; undo; Save writes one diff with the profile's edits.
+3. Ymerflow, one PR, closing YmerFlow/ymerflow-business#192: part B. Checked in the running app: the four states on a sounding with not-in-use early gates; a light-blue cloud of in-use values that loses a culled gate at once; error bars on the chosen soundings; an edit with no layer rebuild (timed); Alt+click several soundings in the profile, each drawn in the sounding plot with a marker in the profile; a plain click clears the set; each shape with Enable, Disable and Clear edits the chosen gates of every shown sounding and no other; the edit shows in the profile at once; undo; Save writes one diff with the profile's edits.
 4. gladly, one PR to `redhog/gladly` from the YmerFlow fork: the gladly items above. Then a release (the maintainer's step).
 5. Ymerflow, one PR on that release, closing YmerFlow/ymerflow-business#193 and YmerFlow/ymerflow-business#194: the axis color and link group wiring. Checked in the running app: a two-axis pane with two colored curves; a lock on a colored axis; a profile pane stays black; zooming the low-moment profile moves the low-moment sounding plot and leaves the high-moment panes alone; the distance axis and the current sounding stay shared; the Linked checkbox unlinks one axis.
 
