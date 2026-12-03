@@ -135,6 +135,19 @@ print_section "Step 2: Bootstrap Provisioning"
 echo "Running bootstrap-provision..."
 BOOTSTRAP_JSON=$(PYTHONPATH=. env/bin/python backend/bin/yf-bootstrap-provision)
 
+# Persist the enriched {registry,storage,cluster} config (protocol + fully-bootstrapped config for
+# each axis, incl. the cluster's real kubeconfig) to a host-local, gitignored, 0600 file — the exact
+# same record prod/runall-production.sh's Step 3 writes, so a later STANDALONE `./docker/build.sh`
+# (run by hand to rebuild just the runner image, NOT as this script's Step 7 child) can reuse the
+# already-resolved cluster auth WITHOUT re-running any bootstrap(). Unlike prod, no app_image_version
+# is merged in: dev runs the backend on the host (no in-cluster backend image is built), and the only
+# consumer of app_image_version — build.sh's production db-update Job — never runs in dev. Written
+# here, right after resolution, so it always reflects the config THIS run actually provisioned.
+DEPLOY_CONFIG_FILE="${PROJECT_ROOT}/.deploy-config.json"
+printf '%s\n' "${BOOTSTRAP_JSON}" > "${DEPLOY_CONFIG_FILE}"
+chmod 600 "${DEPLOY_CONFIG_FILE}"
+print_status "Cached enriched backend config to ${DEPLOY_CONFIG_FILE} (for standalone docker/build.sh)"
+
 # eval runs directly in this shell (not inside a subshell) so the `export` statements it emits
 # actually persist into this script's environment, and therefore into Step 5's yf-migrate
 # subprocess. Do NOT wrap this eval in a command substitution — that would run it in a subshell

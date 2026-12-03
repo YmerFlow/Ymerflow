@@ -62,29 +62,31 @@ fi
 [ -n "$_ENV_STORAGE_PROTOCOL" ] && STORAGE_PROTOCOL="$_ENV_STORAGE_PROTOCOL"
 [ -n "$_ENV_STORAGE_CONFIG_JSON" ] && STORAGE_CONFIG_JSON="$_ENV_STORAGE_CONFIG_JSON"
 
-# ── Standalone: load the enriched config the last deploy cached ───────────────────────────────
-# As a child of prod/runall-production.sh (its Step 10), that script has already
-# bootstrap-provisioned every axis (its Step 3) and exported the ENRICHED
-# REGISTRY_*/CLUSTER_*/STORAGE_* config into our environment — CLUSTER_CONFIG_JSON then already
-# carries e.g. minikube's real kubeconfig, REGISTRY_CONFIG_JSON its resolved addresses/creds.
+# ── Standalone: load the enriched config the last runall cached ───────────────────────────────
+# As a child of prod/runall-production.sh (its Step 10) OR dev/runall.sh (its Step 7), that script
+# has already bootstrap-provisioned every axis and exported the ENRICHED REGISTRY_*/CLUSTER_*/
+# STORAGE_* config into our environment — CLUSTER_CONFIG_JSON then already carries e.g. minikube's
+# real kubeconfig, REGISTRY_CONFIG_JSON its resolved addresses/creds.
 # Run STANDALONE (`./docker/build.sh <env>` by hand to rebuild just the runner image), we only have
 # config.env's RAW pre-bootstrap values — CLUSTER_TYPE=<type> with CLUSTER_CONFIG_JSON={} and no
 # kubeconfig — so yf-materialize-kubeconfig below dies with KeyError: 'kubeconfig' (and the
 # production registry step fails likewise).
 #
-# Re-read the enriched config that Step 3 of the LAST deploy cached to .deploy-config.json (see
-# prod/runall-production.sh) and export the same env vars its own eval does. This runs NO
-# bootstrap() — it never starts/resizes/restarts the cluster, re-mints a credential, or redeploys
-# anything; it just reuses this deploy's already-resolved config, uniformly for every cluster type.
-# Guarded on an empty INHERITED _ENV_CLUSTER_CONFIG_JSON (runall always passes a non-empty, enriched
-# one), so it never runs — and never overrides live values — in the runall-child path.
-if [ "${DEPLOYMENT:-}" = "production" ] && [ -z "$_ENV_CLUSTER_CONFIG_JSON" ]; then
+# Re-read the enriched config the LAST runall cached to .deploy-config.json (written identically by
+# both dev/runall.sh and prod/runall-production.sh) and export the same env vars their own eval does.
+# This runs NO bootstrap() — it never starts/resizes/restarts the cluster, re-mints a credential, or
+# redeploys anything; it just reuses that run's already-resolved config, uniformly for every cluster
+# type AND deployment mode. Guarded on an empty INHERITED _ENV_CLUSTER_CONFIG_JSON (runall always
+# passes a non-empty, enriched one), so it never runs — and never overrides live values — in the
+# runall-child path.
+if [ -z "$_ENV_CLUSTER_CONFIG_JSON" ]; then
     DEPLOY_CONFIG_FILE="$(pwd)/.deploy-config.json"   # pwd == project root (cd'd at top of script)
     if [ ! -f "${DEPLOY_CONFIG_FILE}" ]; then
+        _RUNALL=$([ "${DEPLOYMENT:-}" = "production" ] && echo "prod/runall-production.sh" || echo "dev/runall.sh (or ./runall.sh)")
         echo "ERROR: ${DEPLOY_CONFIG_FILE} not found." >&2
-        echo "  It is written by prod/runall-production.sh on each deploy and holds the enriched" >&2
-        echo "  registry/cluster config a standalone docker/build.sh needs. Run a full deploy" >&2
-        echo "  (prod/runall-production.sh) once before building a runner image standalone." >&2
+        echo "  It is written by ${_RUNALL} on each run and holds the enriched registry/cluster" >&2
+        echo "  config (incl. the cluster's kubeconfig) a standalone docker/build.sh needs. Run a" >&2
+        echo "  full setup (${_RUNALL}) once before building a runner image standalone." >&2
         exit 1
     fi
     echo "Loading enriched backend config cached by the last deploy (${DEPLOY_CONFIG_FILE})..." >&2
@@ -98,7 +100,7 @@ if [ "${DEPLOYMENT:-}" = "production" ] && [ -z "$_ENV_CLUSTER_CONFIG_JSON" ]; t
     # Capture-then-eval (NOT `eval "$(...)"` directly): eval always returns 0 on empty stdout, so a
     # direct form would swallow the python exit code below. The assignment's `|| exit 1` propagates it.
     _DEPLOY_EXPORTS=$(python3 -c '
-import json, sys, shlex
+import json, os, sys, shlex
 
 with open(sys.argv[1]) as f:
     data = json.load(f)
@@ -116,15 +118,21 @@ for axis, (protocol_var, config_var) in axis_map.items():
     config_json = json.dumps(entry["config"])
     lines.append(f"export {protocol_var}={shlex.quote(protocol)}")
     lines.append(f"export {config_var}={shlex.quote(config_json)}")
+# app_image_version only matters in production, where build.sh runs the db-update as an in-cluster
+# Job that must pull the exact backend image the deploy pushed (recomputing a tag from current code
+# would name an image that was never pushed -> ImagePullBackOff). dev/runall.sh builds no backend
+# image and never writes this key; dev build.sh updates the DB directly on the host, so its absence
+# is expected and APP_IMAGE_VERSION is simply left unset (build.sh falls back to resolving it).
 app_image_version = data.get("app_image_version")
-if not app_image_version:
+if os.environ.get("DEPLOYMENT") == "production" and not app_image_version:
     sys.stderr.write(
         "ERROR: .deploy-config.json has no \"app_image_version\" — it predates "
         "prod/runall-production.sh recording the backend image tag. Re-deploy (or re-cache the "
         "file) so a standalone build uses the pushed backend image instead of recomputing a tag "
         "that was never pushed.\n")
     sys.exit(1)
-lines.append(f"export APP_IMAGE_VERSION={shlex.quote(app_image_version)}")
+if app_image_version:
+    lines.append(f"export APP_IMAGE_VERSION={shlex.quote(app_image_version)}")
 print("\n".join(lines))
 ' "${DEPLOY_CONFIG_FILE}") || exit 1
     eval "${_DEPLOY_EXPORTS}"
