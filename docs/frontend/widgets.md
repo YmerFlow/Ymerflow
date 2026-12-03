@@ -267,6 +267,9 @@ GPU/WebGL scientific plotting built on the `gladly-plot` npm package, with a plu
   - `'axisoptions'` with `key === 'locked'`, and `'axislimit'` (a typed limit) → `saveAllPlots()` on `PlotGroupContext`, because the pinned/typed range is shared across every linked plot, not just the one acted on. gladly's lock is **local to one plot** (it does not propagate across links), so Ymerflow does not re-lock the others — it only persists each plot's shared range.
   - **Reset** fires no gladly event, so the `'contextmenu_open'` handler attaches a listener to the menu's own Reset button that calls `saveAllPlots()` on the next microtask (after gladly's linked-axis domain changes settle).
   `PlotGroupContext.saveAllPlots()` iterates a per-plot saver map (each `PlotView` registers its `saveConfigRef` via `addPlot(id, plot, save)`) so one call persists the whole linked workspace.
+  - **Gates**: for each gate layer (`ChannelPlot`, `GateAnomalyPlot`, `SoundingPlot`) the same hook appends a grid of gate checkboxes (`frontend/src/widgets/PlotView/gateMenu.js`). A change calls `PlotGroupContext.setHiddenGatesAll(channel, list)`, which calls every open PlotView's `setHiddenGatesRef` (registered as the fourth argument of `addPlot`); each writes the list into its gate layers of that channel, starting from `plot.getConfig()` so pan and zoom are kept, and persists through `parentUpdate`. "GEX default" passes no list, which removes `hidden_gates` from those layers. See [Hidden gates](#hidden-gates).
+- **Axis titles across a change of quantity kind**: gladly stores each axis's quantity kind in its config (`axes.<slot>.quantity_kind`, written by `getConfig()`) and drops the whole entry, typed `label` included, when the layers give that axis another kind on the next build. A pane built before its data arrives gets fallback kinds (FlightlinePlot falls back to the map kinds), so the build with the data used to drop its typed titles, which then showed as dataset paths. Before every rebuild, `keepTypedAxisTitles()` (`frontend/src/widgets/PlotView/axisKinds.js`) resolves each axis's kind from the layers and, where the stored one differs, keeps only the typed title and the visibility toggles, dropping the rest as gladly would.
+- **Quantity kinds of data columns**: `datamodel/dataset.js` maps known XYZ columns to quantity kinds (`XYZ_STATIC_QK`), among them `TxAltitude`/`tx_altitude`/`tx_alt` to `tx_altitude_m` ("Tx altitude above ground (m)") and `PLNI`/`PowerLineMonitor` to `power_line_noise`. `alt`/`Alt` stay `altitude_m`, since some deliveries hold the system's elevation in them. `toDataGroup()` gives every other column its bare name as quantity kind, so a title reads `Height`, not `current.processed_data.Height`, and the same column of two datasets shares an axis.
 - **Status bar**: each PlotView draws its own readout bar only when `layoutConfig.statusBar` is `true` (off by default). Regardless of that flag, it `publishReadout({ coords })` on mousemove and `publishReadout({ pick })` on click to the shared readout store on `PlotGroupContext`; the one **workspace status bar** (`frontend/src/PlotStatusBar.jsx`, rendered under `<MainLayout />` in `App.jsx`) subscribes and shows the readout for the plot under the pointer. The store is deliberately not React state — see `frontend/src/plotReadoutStore.js` (`plotReadoutStore.test.js`) — so the many-per-second updates write `textContent` directly instead of re-rendering
 
 **Layer Type Structure:**
@@ -379,7 +382,7 @@ The frontend owns the whole workspace-layout JSON Schema and builds it in one pl
 
 Two layer types edit a dataset's in-use flags with the InUse Editor: `ChannelPlot`, the gate profiles along the line, and `GateAnomalyPlot`, a gate-by-distance section. With `inUseMode: true`, a Shift+drag lasso in either one applies the InUse Editor's current action (Enable / Disable / Clear) to the selected soundings and gates.
 
-`GateAnomalyPlot` draws one channel of one dataset as cells: x is `xdist`, the same axis as ChannelPlot, so stacked panes line up; y is the gate, numbered from 1, early gates at the top. Each cell is colored by `log10(value) − log10(running median)`, where the running median is taken over that gate's in-use values within ±`window_m` meters along the line. The scale is brown below the median, white at it, and green above, clipped at ±`range_decades`. Coupling, fences and IP then show as columns and bands against the decay. Cells not in use are grey, as are cells with no value: a non-positive value, or a window where fewer than a quarter of the soundings are in use. Pending edits are drawn as tints: red for manually disabled and blue for manually enabled. The median is recomputed when the dataset, the window or the in-use mask changes, not on every edit. See `frontend/src/widgets/PlotView/gateAnomaly.js`.
+`GateAnomalyPlot` draws one channel of one dataset as cells: x is `xdist`, the same axis as ChannelPlot, so stacked panes line up; y is the gate key, as in the GEX (gate 0 is the first gate), early gates at the top. Each cell is colored by `log10(value) − log10(running median)`, where the running median is taken over that gate's in-use values within ±`window_m` meters along the line. The scale is brown below the median, white at it, and green above, clipped at ±`range_decades`. Coupling, fences and IP then show as columns and bands against the decay. Cells not in use are grey, as are cells with no value: a non-positive value, or a window where fewer than a quarter of the soundings are in use. Pending edits are drawn as tints: red for manually disabled and blue for manually enabled. The median is recomputed when the dataset, the window or the in-use mask changes, not on every edit. See `frontend/src/widgets/PlotView/gateAnomaly.js`.
 
 | Parameter | Default | |
 |---|---|---|
@@ -391,6 +394,7 @@ Two layer types edit a dataset's in-use flags with the InUse Editor: `ChannelPlo
 | `bad_color` | grey | color of cells not in use or without a value |
 | `altitude_correction` | `false` | remove the part of each gate's anomaly that transmitter-height changes explain |
 | `altitude_column` | `""` | transmitter height above ground [m]; empty means the first of `tx_altitude`, `alt`, `TxAltitude`, `tx_alt` in any case, as libaarhusxyz finds it |
+| `hidden_gates` | absent | gates to hide, see [Hidden gates](#hidden-gates) |
 
 The running median absorbs height changes slower than the window, but a fast climb, over a powerline for instance, lowers the early gates and shows as a column. With `altitude_correction` on, each gate's anomaly is fitted, per line and by least squares on in-use cells, against the height anomaly: the height minus its running median, in meters. The fitted term is then removed. The slope is in decades per meter and should be negative and largest at the early gates. Height enters the response only through a factor e^(−2λh), so to first order log amplitude is linear in height; the derivation is in `docs/plans/done/gate-anomaly-altitude.md`. Cells without a height are grey, and if no height column is found the layer draws nothing and logs an error. Pilots often climb over powerlines, so coupled cells that are still in use can bias the slope and the correction can partly hide real coupling: compare a corrected pane with an uncorrected one.
 
@@ -406,8 +410,9 @@ Put each editing layer in its own pane. The layers in one pane share its selecti
       children: [
         { id: "profiles", widget: "PlotView", layoutConfig: {
             layers: [{ ChannelPlot: { dataset: "current.processed_data", channel: "Ch01", inUseMode: true } }],
-            // ChannelPlot gives gladly no axis domains, so set the ranges here.
-            axes: { xaxis_bottom: { min: 0, max: 50000 }, yaxis_left: { scale: "log", min: 1e-4, max: 1e4 } } } },
+            // ChannelPlot gives gladly no distance range, so set it here; its |dB/dt| range
+            // follows the in-use values of the shown gates when yaxis_left has none saved.
+            axes: { xaxis_bottom: { min: 0, max: 50000 }, yaxis_left: { scale: "log" } } } },
         { id: "section", widget: "PlotView", layoutConfig: {
             layers: [{ GateAnomalyPlot: { dataset: "current.processed_data", channel: "Ch01", inUseMode: true } }] } },
       ] },
@@ -417,6 +422,18 @@ Put each editing layer in its own pane. The layers in one pane share its selecti
 ```
 
 PlotViews in one workspace link axes of the same quantity kind, so zooming along `xdist` in one pane moves the other. The section's y axis comes out reversed so that early gates are at the top; to set its range by hand, give `min` the late gate and `max` the early one.
+
+`ChannelPlot` reports its `|dB/dt|` range over the in-use values it draws, pending edits included, so grey gates and dips never stretch it (over every drawn value when none is in use). A range saved in the axis config still wins until a reset. Its pick readout, and `GateAnomalyPlot`'s, names the picked gate by gate key.
+
+#### Hidden gates
+
+`ChannelPlot`, `GateAnomalyPlot` and `SoundingPlot` take `hidden_gates`, a gate list such as `"0-2, 7"` of gate keys, the same index as in the GEX (gate 0 is the first gate). Hiding is view-only. With no `hidden_gates` a layer hides the gates its dataset's GEX turns off: gate keys 0 to `RemoveInitialGates` - 1 of its channel (`dataset.system.Channel<n>.RemoveInitialGates`, counted from the same origin as `NoGates`), worked out on every build and never written into the workspace. A dataset without a GEX, or a channel without `RemoveInitialGates`, hides nothing, and so does an empty list. The parser, the GEX default and the helpers live in `frontend/src/widgets/PlotView/hiddenGates.js`.
+
+- `ChannelPlot` keeps a tile per gate, so the tile-to-gate mapping of the edit path holds, and gives a hidden gate's vertices `NaN`: neither drawn nor selected.
+- `GateAnomalyPlot` keeps every cell in its layout, so `cellEditEntries()` still maps a mask back, gives a hidden gate's cells `gate = NaN`, which its shader drops, and narrows its gate axis to the shown gates.
+- `SoundingPlot` gives a hidden gate a gate time of -1 s, which its shader drops in the ensemble and the current sounding alike.
+
+The right-click menu's gate grid writes the list into every gate layer of the same channel in the workspace (see the **Gates** item above), so the panes of one moment stay linked. A list typed in one pane's Configure form stays that pane's own until the next change in the menu.
 
 #### Saving edits
 

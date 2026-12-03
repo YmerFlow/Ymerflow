@@ -6,6 +6,7 @@ import {
   ensembleAlpha, ensembleXdist, ensembleXdistDomain, ENSEMBLE_BLEND, ENSEMBLE_FILTER_SNIPPET,
 } from './soundingEnsemble.js';
 import { RenderedColumn, renderPackedColumn } from './soundingGeomColumn.js';
+import { hiddenGateKeys, hiddenGatesSchema } from '../hiddenGates.js';
 
 const X_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'x');
 const Y_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'y');
@@ -56,6 +57,9 @@ const VERT = `#version 300 es
     // gate as a line reaching to "infinite time". vColor is zeroed as a transparent fallback.
     float discardNaN = uintBitsToFloat(0x7fc00000u);
     if (cs < 0) { gl_Position = vec4(discardNaN); vColor = vec4(0.0); return; }
+    // A hidden gate carries a gate time of -1 [s] (real gate times are > 0): drop its vertex,
+    // which removes its dot and the segments to its neighbors.
+    if (x <= 0.0) { gl_Position = vec4(discardNaN); vColor = vec4(0.0); return; }
     // vals is a [nS, nGates] column (gate-major: flat = gate*nS + sounding), uploaded straight
     // from the per-gate source arrays with no CPU transpose. sampleColumnND computes
     // idx.x + shape.x*idx.y, so (sounding, gate) with shape (nS, nGates) hits gate*nS + sounding.
@@ -118,6 +122,7 @@ registerLayerType('SoundingPlot', new LayerType({
       color:   { type: 'string',                         default: '#000000' },
       ensembleColor:      ensembleColorSchema,
       saturationCount:    saturationCountSchema,
+      hidden_gates:       hiddenGatesSchema,
       xAxis:   { type: 'string', enum: X_AXES,           default: 'xaxis_bottom' },
       yAxis:   { type: 'string', enum: Y_AXES,           default: 'yaxis_left'   },
       currentSounding: currentSoundingSchema,
@@ -151,9 +156,14 @@ registerLayerType('SoundingPlot', new LayerType({
     const nGates = Math.min(gateIndices.length, gateTimeArray.length);
     if (nGates === 0) return [];
 
-    // Gate time per gate (x axis, abs).
+    // Gate time per gate [s] (x axis, abs). This column is also the per-gate hidden mask: a
+    // hidden gate (view-only) gets -1, which the shader drops in the ensemble and the current
+    // sounding alike. Gate g is gate key gateIndices[g].
+    const hidden = hiddenGateKeys(parameters, dataset);
     const gateX = new Float32Array(nGates);
-    for (let g = 0; g < nGates; g++) gateX[g] = Math.abs(gateTimeArray[g][0]);
+    for (let g = 0; g < nGates; g++) {
+      gateX[g] = hidden.has(Number(gateIndices[g])) ? -1 : Math.abs(gateTimeArray[g][0]);
+    }
 
     // All soundings' RAW gate values as a [nS, nGates] nD column, gate-major: flat[gate*nS +
     // sounding]. The source Gate_Ch* is ALREADY per-gate arrays over soundings, so each gate's

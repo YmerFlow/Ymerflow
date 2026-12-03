@@ -8,6 +8,11 @@ import { getKeys, resolveDataPath } from './colorUtils.js';
 import { nearestSoundingByXdist, soundingParamName } from './soundingMatch.js';
 import { cellEditEntries, segmentEditEntries } from './inUseEdits.js';
 import { addPinnedData, loadPinnedData, pinnedEntries } from './pinnedDatasets.js';
+import {
+  GATE_LAYER_TYPES, formatGateList, gatesWithoutInUse, gexDefaultHiddenGates, hiddenGateKeys,
+} from './hiddenGates.js';
+import { buildGateGrid } from './gateMenu.js';
+import { keepTypedAxisTitles } from './axisKinds.js';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useSearchDatasets } from '../../datamodel/useQueries';
 import { useDatasetDrop } from '../../dnd/datasetDnd';
@@ -104,7 +109,7 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
   // Map of key → { path, part, dsObj, rawData } (or { path, part, message } when there is no
   // part to show) for non-current process datasets; see pinnedDatasets.js.
   const [lazilyLoadedData, setLazilyLoadedData] = useState(new Map());
-  const { addPlot, removePlot, publishReadout, saveAllPlots } = useContext(PlotGroupContext);
+  const { addPlot, removePlot, publishReadout, saveAllPlots, setHiddenGatesAll } = useContext(PlotGroupContext);
 
   // All project datasets (search results carry `.parts`): used to look up a dropped
   // dataset's media types when a dataset is dragged onto this plot.
@@ -174,6 +179,38 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     const fullConfigJson = JSON.stringify(fullConfig);
     if (fullConfigJson === lastSavedRef.current) return;
     lastSavedRef.current = fullConfigJson;
+    parentUpdateRef.current('replace', id, { id, widget, layoutConfig: fullConfig, ...rest });
+  };
+
+  // Write `hidden_gates` into this plot's gate layers of one channel and persist the result.
+  // Called for every open plot by PlotGroupContext.setHiddenGatesAll when a gate checkbox
+  // changes in any plot's menu, so all panes of a channel stay linked. `value` is a gate list
+  // ("0-2, 7"), or undefined to remove the layers' own lists, which brings back the GEX
+  // default. Starts from gladly's live config, as saveConfigRef does, so pan and zoom are
+  // kept. Reassigned every render so it closes over the latest props.
+  const setHiddenGatesRef = useRef(() => {});
+  setHiddenGatesRef.current = (channel, value) => {
+    const plot = plotRef.current;
+    if (!parentUpdateRef.current || !id) return;
+    // Before the plot's first build there is no live config, so start from the prop.
+    const live = plot?.currentConfig
+      ? stripSoundingParam({ ...plot.getConfig() }, plot.currentData)
+      : { ...(configPropRef.current || PlotView.get_default().layoutConfig) };
+    let changed = false;
+    const layers = (live.layers ?? []).map(spec => {
+      const [type, params] = Object.entries(spec ?? {}).find(([, v]) => v != null) ?? [];
+      // Only gate layers of this channel, and only where the list actually changes.
+      if (!GATE_LAYER_TYPES.includes(type) || (params.channel || 'Ch01') !== channel) return spec;
+      if (params.hidden_gates === value) return spec;
+      const { hidden_gates: _old, ...others } = params;
+      changed = true;
+      return { [type]: value === undefined ? others : { ...others, hidden_gates: value } };
+    });
+    if (!changed) return;
+    // Persist like saveConfigRef: keep our own statusBar field, record what was sent.
+    const fullConfig = { ...live, layers };
+    if (configPropRef.current?.statusBar !== undefined) fullConfig.statusBar = configPropRef.current.statusBar;
+    lastSavedRef.current = JSON.stringify(fullConfig);
     parentUpdateRef.current('replace', id, { id, widget, layoutConfig: fullConfig, ...rest });
   };
 
@@ -294,7 +331,7 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     if (!container) return;
     const plot = new Plot(container, { margin: PLOT_MARGIN });
     plotRef.current = plot;
-    addPlot(id, plot, () => saveConfigRef.current());
+    addPlot(id, plot, () => saveConfigRef.current(), (channel, value) => setHiddenGatesRef.current(channel, value));
     if (typeof window !== 'undefined') { (window.__plots ||= {})[id] = plot; } // DEBUG: Playwright hook
 
     // Show data-space coordinates on mousemove — in this plot's own bar (when shown)
@@ -332,15 +369,17 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       // the shared workspace status bar — with the picked point's raw attributes.
       let pickText = '';
       if (result) {
-        const { configLayerIndex, tile, index, layer } = result;
+        const { configLayerIndex, tile, index, layer, gate } = result;
         const isInstanced = layer.instanceCount !== null;
         const row = Object.fromEntries(
           Object.entries(layer.attributes)
             .filter(([k]) => !isInstanced || (layer.attributeDivisors[k] ?? 0) === 1)
             .map(([k, v]) => [k, Number(Array.isArray(v) ? v[tile]?.[index] : v[index]).toPrecision(5)])
         );
+        // A gate layer's pickInfo returns the picked gate's key (as in the GEX); show that
+        // rather than the tile's position, which differs when a dataset's keys do not start at 0.
         pickText =
-          `layer ${configLayerIndex}  tile ${tile}  pt ${index}  ` +
+          `layer ${configLayerIndex}  ${gate != null ? `gate ${gate}` : `tile ${tile}`}  pt ${index}  ` +
           Object.entries(row).map(([k, v]) => `${k}=${v}`).join('  ');
       }
       if (statusPickRef.current) statusPickRef.current.textContent = pickText;
@@ -465,6 +504,27 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       row.appendChild(document.createTextNode('Status bar'));
       menuEl.appendChild(row);
 
+      // One "Gates" grid per gate layer: a checkbox per gate, ticked when shown. A change
+      // is written into every gate layer of that channel in the workspace at once (see
+      // setHiddenGatesRef and gateMenu.js); "GEX default" removes the lists.
+      const rawData = plotRef.current?._rawData;
+      for (const spec of configRef.current?.layers ?? []) {
+        const [type, params] = Object.entries(spec ?? {}).find(([, v]) => v != null) ?? [];
+        if (!GATE_LAYER_TYPES.includes(type)) continue;
+        const channel  = params.channel || 'Ch01';
+        const dataset  = resolveDataPath(rawData, params.dataset);
+        const gateKeys = getKeys(dataset?.layer_data?.[`Gate_${channel}`]).map(Number).sort((a, b) => a - b);
+        if (!gateKeys.length) continue;
+        menuEl.appendChild(buildGateGrid({
+          title: `Gates, ${channel}`,
+          gateKeys,
+          hidden: hiddenGateKeys(params, dataset),
+          gexDefault: gexDefaultHiddenGates(dataset?.system, channel),
+          unused: gatesWithoutInUse(dataset, channel, rawData?._inMemoryDiffs?.[params.dataset]?.[channel] ?? null),
+          onChange: (hidden) => setHiddenGatesAll(channel, hidden == null ? undefined : formatGateList(hidden)),
+        }));
+      }
+
       // gladly's Reset button ("Reset view" / "Reset axis") fires no event, so hook it
       // directly. Our listener runs after gladly's (added later); a microtask lets the
       // reset's linked-axis domain changes settle before we read getConfig() everywhere.
@@ -560,9 +620,11 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     const propConfigChanged = propConfigJson !== lastPropConfigRef.current;
     lastPropConfigRef.current = propConfigJson;
 
-    const baseConfig = propConfigChanged
+    // Where the layers now give an axis another quantity kind than the one stored with it,
+    // keep its typed title, which gladly would drop with the rest of the entry (axisKinds.js).
+    const baseConfig = keepTypedAxisTitles(propConfigChanged
       ? sanitizedConfig
-      : (plot.getConfig() || sanitizedConfig);
+      : (plot.getConfig() || sanitizedConfig), dataForPlot);
     // Inject the latest current sounding into the opted-in layers so the rebuilt layers draw it
     // in the right place; it never touches the data path and is stripped before any persist.
     const configToApply = injectSounding(baseConfig, dataForPlot, currentSoundingRef.current);
