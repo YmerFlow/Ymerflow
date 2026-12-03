@@ -8,22 +8,17 @@ describe('clearSavedElevationRange', () => {
     layers: [{ SoundingResistivityPlot: { dataset: 'current.model' } }],
     axes: {
       xaxis_bottom: { min: 1, max: 5000, quantity_kind: 'resistivity' },
-      yaxis_left: { min: 1250, max: 2500, quantity_kind: 'elevation_m', label: 'Elevation (m)', titleVisible: true },
+      yaxis_left: { min: 1250, max: 2500, quantity_kind: 'elevation_m', label: 'Elevation [m]', titleVisible: true },
     },
   };
 
   it('marks the layer as depth and clears its vertical range once', () => {
-    const out = clearSavedElevationRange(saved, 'Elevation (m)');
+    const out = clearSavedElevationRange(saved);
     expect(out.layers[0].SoundingResistivityPlot.y_axis).toBe('depth');
     expect(out.axes.yaxis_left).toEqual({ titleVisible: true });
     expect(out.axes.xaxis_bottom).toBe(saved.axes.xaxis_bottom);   // the other axis is kept
     // Run again on its own output: nothing more to do.
-    expect(clearSavedElevationRange(out, 'Elevation (m)')).toBe(out);
-  });
-
-  it('keeps a typed title', () => {
-    const typed = { ...saved, axes: { yaxis_left: { min: 1250, max: 2500, label: 'Model' } } };
-    expect(clearSavedElevationRange(typed, 'Elevation (m)').axes.yaxis_left).toEqual({ label: 'Model' });
+    expect(clearSavedElevationRange(out)).toBe(out);
   });
 
   it('clears the axis the layer is on', () => {
@@ -31,7 +26,7 @@ describe('clearSavedElevationRange', () => {
       layers: [{ SoundingResistivityPlot: { dataset: 'current.model', yAxis: 'yaxis_right' } }],
       axes: { yaxis_left: { min: 0, max: 1 }, yaxis_right: { min: 1250, max: 2500 } },
     };
-    const out = clearSavedElevationRange(right, 'Elevation (m)');
+    const out = clearSavedElevationRange(right);
     expect(out.axes).toEqual({ yaxis_left: { min: 0, max: 1 }, yaxis_right: {} });
   });
 
@@ -43,6 +38,6 @@ describe('clearSavedElevationRange', () => {
       ],
       axes: { yaxis_left: { min: 1250, max: 2500 } },
     };
-    expect(clearSavedElevationRange(chosen, 'Elevation (m)')).toBe(chosen);
+    expect(clearSavedElevationRange(chosen)).toBe(chosen);
   });
 });

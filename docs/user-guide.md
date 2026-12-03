@@ -78,7 +78,7 @@ Interactive scientific plotting:
 - **Multi-dataset**: Overlay multiple datasets
 - **Unit Matching**: Automatic axis assignment by units
 - **Right-click menu**: Right-click a plot for axis controls (see below)
-- **1D model plot** (`SoundingResistivityPlot`): resistivity against depth below ground, 0 at the top and increasing downward. Set the layer's `y_axis` to `elevation` in the Configure form to draw it against elevation instead. A 1D model pane saved before depth was the default opens on the depth window the first time, since its saved elevation range would show nothing.
+- **1D model plot** (`SoundingResistivityPlot`): resistivity against depth below ground, 0 at the top and increasing downward. Set the layer's `y_axis` to `elevation` in the Configure form to draw it against elevation instead. A 1D model pane saved before depth was the default opens on the depth window the first time, with the depth title, since its saved elevation range and title would be wrong for depth.
 
 ##### Right-click menu (axes, lock, reset, status bar)
 

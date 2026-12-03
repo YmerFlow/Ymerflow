@@ -1,5 +1,5 @@
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Plot, DataGroup, getAxisQuantityKind } from 'gladly-plot';
+import { Plot, DataGroup } from 'gladly-plot';
 import { ProcessContext } from '../../ProcessContext';
 import { PlotGroupContext } from '../../PlotGroupContext';
 import { registerQuantityKinds } from './quantityKinds';
@@ -506,9 +506,9 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     if (!plot || datasetsLoading || dataLoading) return;
 
     // A 1D model layer saved without y_axis drew elevation; it now draws depth, so its saved
-    // vertical range is cleared once and the layer marked depth (modelDepth.js). The write-back
-    // after the update below persists that, so it happens only on the first load.
-    const loadedConfig = clearSavedElevationRange(config, getAxisQuantityKind('elevation_m').label);
+    // vertical range and title are cleared once and the layer marked depth (modelDepth.js). The
+    // write-back after the update below persists that, so it happens only on the first load.
+    const loadedConfig = clearSavedElevationRange(config);
 
     // rjsf's anyOf merging can leave multiple layer-type keys in one layer spec;
     // gladly iterates all keys so we keep only the first non-null one per spec.
