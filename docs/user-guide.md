@@ -103,6 +103,11 @@ Each axis row has four checkboxes:
 - **Status bar** — toggles this plot's own status bar (the same setting as the Configure form).
 - **Reset view** / **Reset axis** — snaps the view back to the data range (locked axes kept),
   and follows the shared axes across every linked plot.
+- **Gates** (in a plot with a gate profile, gate anomaly section or sounding plot) — a checkbox per gate, ticked when the gate is shown, numbered by gate key as in the GEX (gate 0 is the first gate). Untick a gate to hide it. Hiding is view-only: the data and its in-use flags do not change. A change applies at once, without closing the menu, to every profile, anomaly section and sounding plot of the same channel in the workspace, so the low moment's panes hide the same gates and the high moment's panes are left alone. A gate with no in-use sounding in the part has a grey number. **All** shows every gate, **None** hides every gate, and **GEX default** goes back to the start: with nothing chosen, a pane hides the gates its GEX turns off (`RemoveInitialGates`), the early gates in the transmitter turn-off. A plot with two such layers gets one grid per layer, titled by channel. The list is also the layer's `hidden_gates` field in the Configure form, for example `0-2, 7`; a list typed there stays that pane's own until the next change in the menu.
+
+A gate profile sets its vertical range from the in-use values of the gates it shows, so grey (not-in-use) gates and dips never stretch it. A range saved with the workspace still wins until **Reset view**, so press it after hiding gates to fit the range to the gates left.
+
+Axis titles come from the data: a column the app knows gets its quantity and unit (for example `Tx altitude above ground (m)` for `TxAltitude`), any other column its own name. A title typed into the axis's `label` in the Configure form wins over both.
 
 The menu closes on Escape, a click outside, or Reset. A right-click only opens the menu — it
 never moves the current sounding, and a right-click that closes a drawing polygon or rotates a

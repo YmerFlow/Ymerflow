@@ -2,7 +2,7 @@ import axios from 'axios';
 import { XYZ } from './libaarhusxyz';
 import { MagData } from './magdata';
 import { getDataset } from './api';
-import { Data, DataGroup, registerAxisQuantityKind, parseCrsCode, crsToQkX, crsToQkY } from 'gladly-plot';
+import { Data, DataGroup, registerAxisQuantityKind, getRegisteredAxisQuantityKinds, parseCrsCode, crsToQkX, crsToQkY } from 'gladly-plot';
 // NOTE: WebxtileDataset is intentionally NOT imported here. webxtile.js imports Dataset from this
 // module (subclass → base), so a static import back the other way creates a circular dependency
 // that scrambles class-evaluation order under the bundler ("Class extends undefined"). Non-core
@@ -58,6 +58,10 @@ const DB_VERSION = 1;
   ['time_s',          { label: 'Time (s)',                   scale: 'log' }],
   ['dbdt_abs_pT',     { label: '|dB/dt| (pT)',              scale: 'log' }],
   ['resistivity',     { label: 'Resistivity (Ωm)',           scale: 'log',    colorscale: 'turbo' }],
+  // Common AEM flight columns with a fixed meaning (see XYZ_STATIC_QK). Power-line noise has
+  // no unit here: the delivered unit differs between systems and is not in the data.
+  ['tx_altitude_m',   { label: 'Tx altitude above ground (m)', scale: 'linear' }],
+  ['power_line_noise', { label: 'Power-line noise',          scale: 'linear' }],
 ].forEach(([name, def]) => registerAxisQuantityKind(name, def));
 
 // ── CRS quantity kind registration ───────────────────────────────────────────
@@ -109,7 +113,26 @@ const XYZ_STATIC_QK = {
   Fiducial: 'index', fiducial: 'index', fid: 'index', Fid: 'index',
   // Depth of investigation
   DOI: 'doi_m', doi: 'doi_m',
+  // Transmitter altitude above ground: the ALC name and libaarhusxyz's normalized names.
+  // `alt`/`Alt` stay altitude_m above: some deliveries hold the system's elevation in them.
+  TxAltitude: 'tx_altitude_m', tx_altitude: 'tx_altitude_m', tx_alt: 'tx_altitude_m',
+  // Power-line noise channel, as PLNI or under its ALC name
+  PLNI: 'power_line_noise', PowerLineMonitor: 'power_line_noise',
 };
+
+// A column with no mapped quantity kind takes its bare name as one, so its axis title reads
+// "Height" rather than the full dataset path, and the same column of two datasets shares an
+// axis. Registered once, never over a quantity kind of that name (its label would change).
+// A name holding '__' gets none: gladly reserves it as the 2D axis-pair separator.
+const _columnQks = new Set();
+function columnQuantityKind(col) {
+  if (col.includes('__')) return undefined;
+  if (!_columnQks.has(col)) {
+    if (!getRegisteredAxisQuantityKinds().includes(col)) registerAxisQuantityKind(col, { label: col, scale: 'linear' });
+    _columnQks.add(col);
+  }
+  return col;
+}
 
 // XYZ columns whose QK depends on the dataset's projected CRS
 const XYZ_PROJECTED_X_COLS = new Set(['UTMX', 'UTMx', 'utmx', 'X', 'x', 'Easting', 'easting']);
@@ -949,7 +972,8 @@ export class DatasetCollectionAdapter {
         const arr = ds.getData ? ds.getData(col) : undefined;
         if (arr != null) {
           colData[col] = arr;
-          const qk = ds.getQuantityKind ? ds.getQuantityKind(col) : undefined;
+          // The dataset's own quantity kind, else the bare column name (columnQuantityKind).
+          const qk = (ds.getQuantityKind ? ds.getQuantityKind(col) : undefined) ?? columnQuantityKind(col);
           if (qk != null) qkData[col] = qk;
           const domain = ds.getDomain ? ds.getDomain(col) : undefined;
           if (domain != null) domainData[col] = domain;

@@ -3,6 +3,7 @@ import { resolveDataPath, getFrom, getKeys, toFloat32Array } from '../colorUtils
 import { HEIGHT_COLUMNS, findHeightColumn, gateAnomalyColumn, heightAnomaly, heightCorrectedColumn } from '../gateAnomaly.js';
 import { globalSoundingIndex, soundingState } from '../inUseEdits.js';
 import { selectSoundingOnClick } from '../soundingMatch.js';
+import { hiddenGateKeys, hiddenGatesSchema } from '../hiddenGates.js';
 import { MARKER_HALF_WIDTH, markerXUniforms, currentSoundingSchema, showCurrentSoundingSchema } from './soundingLineMarker.js';
 
 const X_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === 'x');
@@ -12,8 +13,8 @@ const Y_AXES = Object.keys(AXIS_GEOMETRY).filter(a => AXIS_GEOMETRY[a].dir === '
 const QUAD_CX = new Float32Array([0, 1, 1, 0, 1, 0]);
 const QUAD_CY = new Float32Array([0, 0, 1, 0, 1, 1]);
 
-// A gate-by-distance section of one channel: x is xdist, y the gate (1-based, early at
-// the top), and each cell is colored by the gate's value against its own running median
+// A gate-by-distance section of one channel: x is xdist, y the gate key (as in the GEX,
+// gate 0 first, early at the top), and each cell is colored by the gate's value against its own running median
 // along the line (see gateAnomaly.js), brown below and green above, clipped at
 // ±range_decades. Cells are laid out gate by gate (cell t * nSoundings + i), the order
 // cellEditEntries() in inUseEdits.js maps a lasso back through.
@@ -50,7 +51,7 @@ function buildCells(xdist, yDataDict, inuseDict, windowM, height) {
       const c = t * nS + i;
       x0[c] = left[i];
       x1[c] = right[i];
-      gate[c] = Number(gateKey) + 1;
+      gate[c] = Number(gateKey);   // the gate key, the same number as in the GEX
       if (Number.isFinite(column[i])) { diff[c] = column[i]; hasDiff[c] = 1; }
     }
   });
@@ -60,10 +61,17 @@ function buildCells(xdist, yDataDict, inuseDict, windowM, height) {
     if (left[i] < xMin) xMin = left[i];
     if (right[i] > xMax) xMax = right[i];
   }
-  const gateMin = Number(gateKeys[0]) + 1, gateMax = Number(gateKeys[gateKeys.length - 1]) + 1;
-  // Reversed, so early gates are at the top.
-  const domains = { xdist_m: [xMin, xMax], gate_number: [gateMax + 0.5, gateMin - 0.5] };
-  return { gateKeys, nS, x0, x1, gate, diff, hasDiff, domains };
+  return { gateKeys, nS, x0, x1, gate, diff, hasDiff, xRange: [xMin, xMax] };
+}
+
+// The axis ranges for the shown gates: xdist [m] as built, and the gate axis narrowed to the
+// gates not hidden, each gate a band one unit tall around its key. Reversed, so early gates
+// are at the top. With every gate hidden the gate axis keeps all of them.
+function sectionDomains(cells, hidden) {
+  const shown = cells.gateKeys.map(Number).filter(k => !hidden.has(k));
+  const keys = shown.length ? shown : cells.gateKeys.map(Number);
+  const gateMin = Math.min(...keys), gateMax = Math.max(...keys);
+  return { xdist_m: cells.xRange, gate_number: [gateMax + 0.5, gateMin - 0.5] };
 }
 
 function cachedCells(xdist, yDataDict, inuseDict, windowM, height) {
@@ -98,6 +106,8 @@ registerLayerType('GateAnomalyPlot', new LayerType({
     out float vMarker;
     void main() {
       vMarker = isMarker;
+      // A hidden gate's cells carry gate = NaN: dropped offscreen, so neither drawn nor selected.
+      if (isMarker < 0.5 && gate != gate) { gl_Position = vec4(2.0, 2.0, 0.0, 1.0); return; }
       if (isMarker > 0.5) {
         // Current-sounding marker: thin full-height vertical bar at u_markerX (the sounding's xdist).
         vDiff = 0.0; vHasDiff = 0.0; vInuseState = 0.0;
@@ -196,6 +206,7 @@ registerLayerType('GateAnomalyPlot', new LayerType({
         default: [0.82, 0.82, 0.82, 1.0],
         description: 'RGBA color for cells not in use or without a value',
       },
+      hidden_gates: hiddenGatesSchema,
       xAxis: { type: 'string', enum: X_AXES, default: 'xaxis_bottom' },
       yAxis: { type: 'string', enum: Y_AXES, default: 'yaxis_left' },
       showCurrentSounding: showCurrentSoundingSchema,
@@ -232,6 +243,13 @@ registerLayerType('GateAnomalyPlot', new LayerType({
     const cells = cachedCells(toFloat32Array(flightlines.xdist), yDataDict, inuseDict, windowM, height);
     const { gateKeys, nS } = cells;
 
+    // Hidden gates (view-only): their cells keep their place in the layout, so the lasso mask
+    // still maps back through cellEditEntries(), but get gate = NaN, which the shader drops.
+    // A copy, so the cached section is never changed.
+    const hidden = hiddenGateKeys(parameters, dataset);
+    const gateAttr = hidden.size ? cells.gate.map(g => (hidden.has(g) ? NaN : g)) : cells.gate;
+    const domains = sectionDomains(cells, hidden);
+
     // Pending edits: _inMemoryDiffs[datasetPath][channel], as for ChannelPlot.
     const channelDiff = parameters.inUseMode
       ? (rawData?._inMemoryDiffs?.[parameters.dataset]?.[channel] ?? null)
@@ -260,13 +278,13 @@ registerLayerType('GateAnomalyPlot', new LayerType({
     const dataLayer = {
       attributes: {
         cx: QUAD_CX, cy: QUAD_CY,
-        x0: cells.x0, x1: cells.x1, gate: cells.gate,
+        x0: cells.x0, x1: cells.x1, gate: gateAttr,
         diff: cells.diff, has_diff: cells.hasDiff, inuse_state: inuseState,
         isMarker: new Float32Array(nCells),
       },
       attributeDivisors: divisors,
       uniforms,
-      domains: cells.domains,
+      domains,
       primitive: 'triangles',
       vertexCount: 6,
       instanceCount: nCells,
@@ -284,7 +302,7 @@ registerLayerType('GateAnomalyPlot', new LayerType({
       },
       attributeDivisors: divisors,
       uniforms,
-      domains: cells.domains,
+      domains,
       primitive: 'triangles',
       vertexCount: 6,
       instanceCount: 1,
@@ -294,12 +312,16 @@ registerLayerType('GateAnomalyPlot', new LayerType({
     return [dataLayer, markerLayer];
   },
 
-  // Instances are laid out gate-major (instance = gate*nS + sounding), so the hit instance
-  // maps to flightlines row index % nS, with gate = floor(index / nS).
+  // Instances are laid out gate-major (instance = t*nS + sounding), so the hit instance
+  // maps to flightlines row index % nS, in the gate at position floor(index / nS); `gate` is
+  // that gate's key, as in the GEX.
   pickInfo(regl, parameters, data, plot, layer, { index }) {
-    const nS = resolveDataPath(plot?._rawData, parameters.dataset)?.flightlines?.xdist?.length;
+    const dataset = resolveDataPath(plot?._rawData, parameters.dataset);
+    const nS = dataset?.flightlines?.xdist?.length;
     if (!nS) return { dataIndex: null };
-    return { dataIndex: index % nS, gate: Math.floor(index / nS) };
+    const t = Math.floor(index / nS);
+    const gateKeys = getKeys(dataset.layer_data?.[`Gate_${parameters.channel || 'Ch01'}`]).sort((a, b) => a - b);
+    return { dataIndex: index % nS, gate: gateKeys[t] != null ? Number(gateKeys[t]) : t };
   },
   onClick: selectSoundingOnClick,
 }));
