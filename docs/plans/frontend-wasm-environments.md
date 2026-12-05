@@ -32,6 +32,15 @@ import/transform/filter steps on `libaarhusxyz` + pandas/numpy/scipy. Inversion 
 Docker/K8s environments. An environment simply *is or isn't* WASM; whether a given process type fits is
 decided when its environment is built (its dep closure must be Pyodide-satisfiable), not at run time.
 
+**Widening to geo-filters without unkernel:** much of the geo stack is *already* Pyodide-native and
+therefore in scope at full wasm speed — `geopandas`, `shapely` (wraps **GEOS**), `pyproj` (wraps
+**PROJ**) and `fiona` ship as first-class Pyodide packages (GEOS/PROJ are emscripten-compiled to wasm in
+the distribution). So geopandas spatial ops — including joins (GEOS predicate evaluation) — run as native
+wasm, not emulation. The genuine Pyodide gap is **`rasterio`/`pyogrio`/full GDAL**: `pyogrio` is not in
+Pyodide and GDAL `/vsizip/`-style access isn't guaranteed in wasm. That residual GDAL-dependent tier is
+the only part of "all filters" Pyodide can't cover — and is exactly what the **unkernel** alternative
+below exists to reach (see §Alternative runtime and §Comparison).
+
 **Widening the slice:** the buildable subset can be grown by making heavy, browser-hostile dependencies
 **optional extras** in the process packages. E.g. move `geopandas` in `emerald-processing-em` to an
 `extras_require` group so the base install (and the filters that don't touch it) is Pyodide-satisfiable;
@@ -360,3 +369,73 @@ environment. It assembles a **self-contained Emscripten image** (D7) for the tar
   change to the generic harness, the storage format, the `wasm_image_url` handoff, the Environment model,
   or the upload/state endpoints.** (The harness is already image-content-agnostic — there is no per-image
   loader to add.)
+
+## Alternative runtime: unkernel (Linux-in-wasm)
+
+An alternative to Pyodide for the *browser runtime* only: [`unkernel`](https://github.com/pithings/unkernel)
+— a real Linux kernel compiled to WebAssembly, plus `kwemu` (an **aarch64 CPU emulator** written in Zig)
+that executes **unmodified aarch64 Linux binaries** respecting the kernel's page tables, plus paravirtual
+JS devices for storage/network/display. In the browser it boots an aarch64 Linux userland to a shell in
+under a second, with ext4/overlayfs/tmpfs and persistence via IndexedDB/OPFS.
+
+**Why it's attractive here.** Because it runs *unmodified Linux binaries*, the browser runtime executes
+**the same aarch64 userland our Docker images already contain** — `pip install` of anything, including
+**`rasterio`/full GDAL/`pyogrio`** and SimPEG-free native geo deps. This dissolves the entire Pyodide
+packaging problem: no second dependency universe, no "Pyodide-satisfiable" guard, no extras-split dance.
+`create_wasm_environment` collapses toward `create_environment` — one image, one dependency reality —
+which is the real fragility win.
+
+**Fit with this plan's architecture.** The **D7 ABI is runtime-agnostic by design**, and unkernel honors
+it cleanly — arguably better than Pyodide, since the rootfs *is* the image and the entrypoint is just a
+command (no in-image Pyodide bootstrap). What survives **unchanged** regardless of Pyodide-vs-unkernel:
+D1 (byte proxy upload), D3 (create→RUNNING→DONE browser-driven state), D4 (`wasm_image_url` /derived
+`runtime`), D5 (`_create_outputs` scan), D8 (`frontend` virtual cluster, zero-cost), and the entire
+backend §1/§3 and frontend §5 plumbing. The fork is confined to:
+- **§2 build process** — assemble/pack an unkernel-compatible aarch64 **rootfs** (near-identical to the
+  Docker image) instead of a Pyodide wheel bundle; `wasm_image_url` points at that rootfs artifact.
+- **§4 harness internals** — boot the image under unkernel and bridge storage through unkernel's
+  paravirtual FS (D6) instead of Pyodide's `Module.FS`. The harness stays Python-agnostic (it already is).
+- **Cold-start (D7 tier-2)** — unkernel boots a full Linux in <1s with built-in IndexedDB/OPFS
+  persistence, so the bespoke Pyodide memory-snapshot engineering is largely replaced by unkernel's own
+  persistence rather than hand-built.
+
+**The hard limit — no way to bypass the CPU emulator.** Unkernel has **no WASI path, no native-wasm guest
+execution, and no way to load a wasm module as a Linux process**: every guest is an aarch64 binary run
+through kwemu. Its JIT only translates **aarch64 → wasm at runtime** (1.6–2.3× over the interpreter); it
+does **not** run wasm you supply. So you cannot cross-compile a hot library to wasm and skip kwemu *inside*
+unkernel — native-wasm speed exists only in the Pyodide/emscripten world. CPU-bound native work (e.g.
+GEOS spatial joins, raster math) therefore runs **emulated and slow** under unkernel. Combined with the
+plan's "small datasets only" premise this is tolerable for I/O-bound filters, but it is the defining
+cost. Other constraints: single CPU by default (SMP needs cross-origin isolation headers), a kernel wasm
+trap kills the session, larger boot artifact than Pyodide's ~9MB core, and the project is young/single-
+vendor (treat its "Linux 7.x" marketing skeptically — benchmark before betting on it).
+
+## Comparison: Pyodide vs unkernel
+
+Both are browser runtimes behind the *same* D7 image ABI; the choice is per-environment and not mutually
+exclusive — unkernel can be added later as a **second runtime/image type** with no platform changes
+beyond §2/§4. This plan ships **Pyodide first**; unkernel is the documented path to widen coverage.
+
+| Dimension | **Pyodide** (plan baseline) | **unkernel** (alternative) |
+|---|---|---|
+| Mechanism | CPython compiled to wasm; packages are wasm-native builds | Real Linux-in-wasm + aarch64 CPU **emulation** (kwemu) |
+| Native/compute speed | **Native wasm** — fast (numpy/scipy/pandas, GEOS, PROJ) | **Emulated aarch64** — slow for CPU-bound (geo joins, raster) |
+| Package coverage | Pyodide set + pure-Python + emscripten wheels; **no pyogrio/full GDAL/SimPEG** | **Anything that `pip install`s** on aarch64 Linux: rasterio/GDAL, etc. |
+| geopandas/shapely/pyproj | ✅ ships as wasm, **fast** | runs, but emulated/slower |
+| `rasterio` / full GDAL | ⚠️ **the gap** (pyogrio absent, GDAL in wasm not guaranteed) | ✅ real GDAL, just works (emulated speed) |
+| Dependency universe | **Two** (Docker + Pyodide bundle) — the main fragility | **One** (same rootfs as Docker) — the fragility win |
+| Build process (§2) | assemble Pyodide runtime + wheels + schema + bootstrap | pack aarch64 rootfs ≈ the Docker image |
+| Cold start (D7) | bespoke compile-cache + memory snapshot in IDB | Linux boots <1s; built-in IDB/OPFS persistence |
+| Compile-your-own to wasm | yes (emscripten), you do the cross-compile | **impossible by design** — no wasm-guest path |
+| Maturity | mature, widely used (JupyterLite etc.) | young, single-vendor; spike before relying on it |
+
+**Decision guidance.**
+- **geopandas / shapely / pyproj filters:** use **Pyodide** — already wasm-native and faster; unkernel is
+  strictly worse here. This extends the baseline slice at no new infrastructure cost.
+- **`rasterio` / full GDAL / `pyogrio` filters:** the **only** tier where unkernel earns its keep — it's
+  the sole way to run real GDAL in-browser at all, accepting emulated speed on small inputs.
+- **Inversion / SimPEG:** neither — stays server-side (slow emulated *and* defeats the offload rationale).
+- **Fragility-driven preference:** if eliminating the second dependency universe is the dominant goal,
+  unkernel is compelling *as a whole-fleet runtime* — but validate emulated-filter latency on real
+  datasets in a throwaway spike (pack one geo-filter rootfs, boot under unkernel, run it, measure) before
+  committing, and let the Pyodide path prove the shared backend/state/upload machinery first.
