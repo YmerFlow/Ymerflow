@@ -5,9 +5,13 @@ re-run of a fragmentable process decides which fragments to recompute and which
 to reuse from the previous version**. It is referenced by the parallelization
 plan; it is not itself a plan.
 
-Related architecture docs (siblings): the version-fragment execution model, rootless
-datasets and reader-side root reconstruction, and the grid-split and join
-process types. This document assumes those concepts but only defines reuse.
+Related architecture docs (siblings): the [content-addressed fragment
+store](./fragment-store.md) (the foundation — fragment identity, the link / attach
+/ launch resolution, retryable failure, on-disk layout), the version-fragment
+execution model, rootless datasets and reader-side root reconstruction, and the
+grid-split and join process types. This document assumes those concepts but only
+defines reuse; the store doc is the authority for how the reuse decision is
+represented and resolved.
 
 ## Context
 
@@ -76,36 +80,54 @@ so on. No content hashing is required anywhere — URL equality is the signal.
 
 ## The reuse rule
 
-Each version fragment records the **set of input part URLs it consumed** (across
-all dataset parameters), plus the process's non-fragment parameters. Together
-these form its memoization key. Comparison is always against **N−1**, the
-immediately previous version of the same process.
+A fragment's inputs determine its output: the **set of input part URLs it
+consumes** (across all dataset parameters), the process's non-fragment
+parameters, and the process code (type + environment image digest). These form
+its **content key** (hashed; see [`fragment-store.md`](./fragment-store.md)). A
+fragment is not owned by a version — it is an entry in a content-addressed
+**fragment store**, so a re-run **resolves each fragment's key against that
+store** rather than diffing against the immediately previous version.
 
-For fragment `F` at version N:
+For fragment `F` of the version being realised, the coordinator computes `F`'s key
+and resolves it:
 
-> `rerun(F)` ⟺ **any non-fragment parameter changed** (relative to N−1)
-> **OR** the set of input part-`F` URLs differs from the set N−1's version
-> fragment `F` recorded consuming (where an absent/empty part ≠ any URL, so
-> present-vs-absent counts as a difference).
+> - store entry **DONE** → **link** `F` to that result (reference its output URLs;
+>   run nothing);
+> - store entry **RUNNING** → **attach** to the in-flight computation (run
+>   nothing, share its result);
+> - **FAILED or absent** → **run** `F`.
 
 - Any change to a non-fragment parameter (scalars, config, a whole-dataset
-  parameter with no parts) re-runs **every** fragment. This is deliberately
-  coarse: there are no per-fragment parameter overrides.
-- Otherwise `F` re-runs iff some dataset parameter's part named `F` changed URL.
-- If `F` does not re-run, its output is **linked** to N−1's version fragment `F`
-  output: the new version references those output URLs and writes nothing.
+  parameter with no parts) — or to the process code — changes **every** fragment's
+  key, so all re-run. This is deliberately coarse: there are no per-fragment
+  parameter overrides.
+- Otherwise `F`'s key changes iff some dataset parameter's part named `F` changed
+  URL (an absent/empty part contributes no URL, so present-vs-absent is a change).
+  An unchanged key with a DONE entry links; an unchanged key still being computed
+  attaches; a changed key with no prior successful entry runs.
+
+Resolving against the store rather than strictly against N−1 is what lets a re-run
+started **while a previous re-run is still in flight** attach to the fragments that
+previous run is already computing, instead of recomputing them — the
+concurrent-edit case (worked example below; see also
+[`fragment-store.md`](./fragment-store.md)).
 
 ### Preconditions and edge cases
 
-- **First version** (no N−1): every fragment runs.
-- **Linkability:** a fragment can be linked only if N−1's corresponding
-  version fragment is `DONE`. A failed or missing N−1 fragment forces a re-run.
-- **New / removed parts:** a part name present at N but not N−1 has no prior URL
-  to match → runs. A part removed at N is simply absent.
+- **Nothing in the store yet** (first run, or first run after migration): every
+  key is absent, so every fragment runs.
+- **Linkability:** a key can be linked only if its store entry is `DONE`; a
+  `RUNNING` entry is attached to; a `FAILED` or absent key runs. A failed entry is
+  **retryable** — re-running resolves to the same key and relaunches it in place
+  (see [`fragment-store.md`](./fragment-store.md), "Retry"), it is not a tombstone.
+- **New / removed parts:** a part present now but with no prior successful entry
+  has nothing to link → runs. A part no longer produced is simply absent from the
+  new version's manifest.
 - **Reuse is always safe to skip:** if identical content ever ends up under
   different URLs (something recomputed without linking), the fragment merely
   re-runs unnecessarily. That is missed reuse, never a wrong result — linking is
-  an optimization, recomputation is always correct.
+  an optimization, recomputation is always correct. (This is also why migration
+  can be forward-only: historical results outside the store simply re-run once.)
 
 ## Consequences
 
@@ -113,12 +135,15 @@ For fragment `F` at version N:
    everything: arbitrary part keys and per-part file URLs. Reuse needs no
    per-part hash and no new fields in the dataset.
 
-2. **Change detection is metadata-only.** The backend compares the `parts` URL
-   maps of the current inputs against those N−1 consumed. It never reads part
-   bytes, keeping it a lightweight coordinator.
+2. **Change detection is metadata-only.** The backend derives each fragment's key
+   from the `parts` URL maps of the current inputs and matches it against the
+   store. It never reads part bytes, keeping it a lightweight coordinator.
 
-3. **Each version fragment persists its consumed input part-URL set** as its
-   memoization key, so N can compare against N−1.
+3. **Each fragment's content key indexes the store.** The key (code +
+   non-fragment parameters + consumed input part-URL set) is what a re-run looks
+   up to decide link / attach / launch — no per-part content hash of the *output*
+   is needed, and no N−1 bookkeeping; the key is computed from the current inputs
+   and matched against the store (see [`fragment-store.md`](./fragment-store.md)).
 
 4. **No retention problem.** Linking means later versions reference earlier
    versions' byte locations by URL — but this system has **no per-version,
@@ -139,5 +164,16 @@ A processing step over a 200-flightline survey, with a manual-edit parameter:
   empty, so present-vs-absent already differs).
 - Change detection: non-fragment parameters unchanged; the survey parameter's
   part URLs unchanged; the edit parameter's part URLs differ only for `L050` and
-  `L137`. So exactly those two fragments re-run; the other 198 are linked to v1
-  outputs, byte-for-byte, with no copy and no compute.
+  `L137`. So exactly those two keys are absent from the store and run; the other
+  198 keys are `DONE` and link to v1's outputs, byte-for-byte, with no copy and no
+  compute.
+- **v3, concurrent:** while v2's `L050`/`L137` fragments are still running, the
+  user edits `L200` and re-runs. v3's `L200` key is new → runs. v3's `L050` and
+  `L137` keys are **unchanged from v2** (the v3 edit dataset carries v2's edits
+  forward) and their store entries are still `RUNNING` → v3 **attaches** to them
+  rather than recomputing. The remaining 197 link to `DONE` entries. So v3 launches
+  one new fragment (`L200`) and shares v2's two in-flight ones — the edit of
+  `L200` proceeds without waiting for, duplicating, or clobbering the `L050`/`L137`
+  work. (This relies on the edit tooling chaining each edit dataset off the
+  previous one — the link-forward rule of "URL identity is content identity"
+  above — so edits accumulate rather than one edit dropping another's.)

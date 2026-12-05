@@ -6,9 +6,14 @@ out over parts, how fragments are **batched into pods** and run, how they are
 reused, and how their outputs assemble back into a single on-disk dataset. It is
 referenced by the parallelization plan; it is not itself a plan.
 
-Reuse / change detection (which fragments run vs link) is specified separately in
-[`reuse.md`](./reuse.md). This document covers the representation, batching and
-lifecycle; reuse supplies the per-fragment decision.
+Fragment **identity, resolution (link / attach / launch), the retryable-failure
+lifecycle and the on-disk layout** are specified in
+[`fragment-store.md`](./fragment-store.md), which this document builds on: a
+fragment is an entry in a content-addressed store and a `ProcessVersion` is a
+**manifest** of fragment keys. Reuse / change detection (which fragments run vs
+link vs attach) is specified in [`reuse.md`](./reuse.md). This document covers the
+execution representation — batching and the pod lifecycle; the store supplies
+identity, and reuse supplies the per-fragment decision.
 
 ## The model
 
@@ -17,9 +22,11 @@ Today: `Process → ProcessVersion`, with exactly one Kubernetes Job per
 hang off the version (see `backend/models/process.py`,
 `backend/services/job_orchestrator.py`).
 
-New: two levels below the version — the **version fragment** (the unit of
-identity and reuse) and the **batch** (the unit of execution: one Kubernetes Job
-/ pod, running a group of fragments one after another).
+New: two levels below the version — the **version fragment** (the unit of reuse,
+identified by its content key as a store entry; see
+[`fragment-store.md`](./fragment-store.md)) and the **batch** (the unit of
+execution: one Kubernetes Job / pod, running a group of fragments one after
+another).
 
 ```
 Process
@@ -30,12 +37,13 @@ Process
      ├─ VersionFragment parts/L050 ┐
      ├─ VersionFragment parts/L051 ├─ batch 1 → one Job/pod
      ├─ VersionFragment parts/L052 ┘
-     └─ VersionFragment parts/L137 → linked (reused from N−1; in no batch, no Job)
+     └─ VersionFragment parts/L137 → linked (DONE in the store; in no batch, no Job)
 ```
 
-A **`VersionFragment`** is the unit of identity and reuse: one per part, it
-records the input it consumed (its memoization key; see [`reuse.md`](./reuse.md))
-and carries a derived state. A **batch** is the unit of execution: the
+A **`VersionFragment`** is the unit of reuse: one per part, identified by its
+content key — a store entry recording the input it consumed (its memoization key;
+see [`reuse.md`](./reuse.md) and [`fragment-store.md`](./fragment-store.md)) —
+carrying a derived state. A **batch** is the unit of execution: the
 coordinator groups the fragments that must run into batches and launches **one
 Kubernetes Job (one pod) per batch**; that pod processes its fragments
 **sequentially**, calling the process's `run()` once per fragment.
@@ -56,7 +64,12 @@ non-fragmented code path.
 
 ## Identity
 
-A version fragment is identified by `(process_id, version, part_path)`.
+A version fragment's **stored identity is its content key** —
+`hash(process_type, environment image digest, non-fragment parameters,
+input-part-URL-set)` — not the version that requested it. See
+[`fragment-store.md`](./fragment-store.md) for the key and the store it indexes; a
+`ProcessVersion` references its fragments by key. Within a version, a fragment is
+*addressed* by `part_path` for fan-out.
 
 `part_path` is the path of the part within the dataset layout — `root` for the
 whole dataset, `parts/<flightline>` for a line part. **The root is not special**:
@@ -64,10 +77,12 @@ it is just another `part_path`, which is why the degenerate (non-fragmented) cas
 needs no sentinel and no special handling — it is the fragment at `part_path =
 root`.
 
-A **batch** is identified by `(process_id, version, batch_index)` and owns a
-single Kubernetes Job. A fragment belongs to at most one batch (a linked fragment
-belongs to none). Batch membership is recomputed fresh each version — it is an
-execution grouping, not stable identity, so nothing downstream references a batch.
+A **batch** owns a single Kubernetes Job and is identified by the UUID the
+coordinator mints for it (also the per-attempt dir name in the store layout; see
+[`fragment-store.md`](./fragment-store.md)). A launched fragment belongs to one
+batch; a linked or attached fragment belongs to none. Batch membership is
+recomputed fresh each time a version is realised — it is an execution grouping,
+not stable identity, so nothing downstream references a batch.
 
 ## Parallelism and batching
 
@@ -141,17 +156,20 @@ across-version parallelism, now operating across the batches of a single version
 with the batch count capped by `P`.
 
 Within a pod, the runner processes its fragments in sequence: for each, it calls
-`run()`, and the fragment writes its own slice of the output (its part files +
-partial `info.json`, below). A fragment whose `run()` raises is logged (the
-traceback goes to the pod's logs — never swallowed) and **skipped**, and the pod
-continues to the next fragment; a skipped fragment simply produces no partial (see
-failure, below). Pod-level setup that is per-pod rather than per-fragment —
+`run()`, and the fragment writes its own slice of the output (its part files into
+`fragments/{hash}/{batch_id}/` + its `index.json` marker, below). A fragment whose
+`run()` raises is logged (the traceback goes to the pod's logs — never swallowed)
+and **skipped**, and the pod continues to the next fragment; a skipped fragment
+simply writes no marker (see failure, below). Pod-level setup that is per-pod rather than per-fragment —
 notably the short-lived-credential re-mint and the refresher subprocess
 (`runner.py`) — runs **once per pod**, so a batch of K fragments spawns one
 refresher, not K.
 
-A fragment that is **linked** (reused from N−1 per [`reuse.md`](./reuse.md)) is in
-no batch and runs no Job; the coordinator records it directly as DONE.
+A fragment that is **linked** (resolved to a DONE store entry) is in no batch and
+runs no Job; the coordinator records it directly as DONE. A fragment **attached**
+to a still-RUNNING store entry (another in-flight batch of this or another version
+is computing the same key; see [`fragment-store.md`](./fragment-store.md)) is
+likewise in no batch of this version — it shares that batch's result.
 
 **Cancellation.** A version now owns up to `P` Jobs rather than one, so
 cancelling a version must cancel **every** batch it launched — deleting all of
@@ -169,48 +187,47 @@ one runaway fragment cannot consume the whole pod's deadline and starve the rest
 
 ## Output layout and assembly
 
-**On-disk layout is unchanged from today.** A version's output dataset still lives
-at `processes/{process_id}/{version}/datasets/{dataset_id}/` with `root.*` files
-and `parts/<flightline>.*` files and a single `info.json`
-(`docs/architecture/storage.md`, `dataset_utils.py`). A **rootless** dataset looks
-identical to today's dataset **minus the root files** — nothing else differs.
+**The layout has two levels: the fragment store and the per-version dataset
+manifest.** A fragment's own bytes do **not** live under the version's dataset
+dir — they live in the content-addressed store at
+`fragments/{hash}/{batch_id}/…`, committed by a per-fragment `index.json` marker
+(the full layout, the batch-id attempt dirs, and the written-last-and-atomically
+commit discipline are specified in [`fragment-store.md`](./fragment-store.md)).
+The version's output dataset at
+`processes/{process_id}/{version}/datasets/{dataset_id}/` holds only the merged
+**`info.json` manifest**, whose `files`/`parts` maps **link** to those store
+URLs — so the on-disk *dataset* shape readers see is exactly today's
+(`docs/architecture/storage.md`, `dataset_utils.py`), with the heavy bytes
+referenced rather than copied beneath it. A **rootless** dataset is the case where
+no root fragment contributed, so the top-level `files` key is absent — nothing
+else differs.
 
-Each fragment writes only its own slice of this layout — the root fragment writes
-`root.*`, a line fragment writes its `parts/<flightline>.*` — plus a **partial
-`info.json`** contributing only its slice of the final document, **regardless of
-which batch/pod ran it**:
+Each fragment contributes only its own slice of the manifest — its `index.json`
+marker lists exactly:
 
 - root fragment → `{ "files": { … } }`
 - line fragment `L050` → `{ "parts": { "L050": { "files": { … } } } }`
 
-**The partial `info.json` is the fragment's commit marker.** A fragment MUST
-write it **last** — after all of its own part files are durably written — and
-**atomically** (write-to-temp-then-rename, as the storage layer already does
-elsewhere). This is a hard requirement on every fragmentable `run()`, not an
-incidental ordering: fragment state is derived from the partial's *presence*
-(below), so a partial that exists must imply that every part file it references
-is complete. Writing the partial first — or concurrently with the part files —
-would let a pod that dies mid-write leave a present partial pointing at a
-truncated part; that fragment would be read as DONE and would silently corrupt
-downstream reuse, because `same URL ⟺ same bytes` (see [`reuse.md`](./reuse.md))
-no longer holds. Written last and atomically, a crash can only ever *drop* the
-partial, never leave a premature one, so the `absent-partial ⟹ FAILED` rule
-stays correct.
+whose values are the store URLs the fragment wrote (or, for a linked/attached
+fragment, the store URLs of the entry it resolved to). The marker is the
+fragment's **commit marker** — written last and atomically, its presence ⟺ DONE —
+which is what makes the `absent-marker ⟹ FAILED` derivation below sound; see
+[`fragment-store.md`](./fragment-store.md) for why.
 
-Fragments in the same pod write distinct part files and distinct partials, and
-fragments in different pods write into the same version's `datasets/{id}/` tree
-without collision (write-once URLs; see [`reuse.md`](./reuse.md)) — so batching
-never affects the on-disk result.
+Because every fragment writes into its own key-derived store dir
+(`fragments/{hash}/{batch_id}/…`), fragments in the same pod and fragments in
+different pods never collide, whatever the batching — so batching never affects
+the on-disk result.
 
-The canonical `info.json` is produced by a **dumb recursive merge** of all the
-partials. The merger knows nothing about datasets, parts, or fragments — it is a
-generic deep JSON merge: dicts union key-by-key recursively; leaf values must
-agree across partials, and a conflict (two partials asserting different values for
-the same leaf) is a **hard error**, not silently resolved — nothing in the design
-should ever produce one, so a conflict signals a bug. Merging the partials above
-yields exactly today's `{ id, mime_type, dataset_name, files, parts }`. A rootless
-dataset is just the case where no root fragment contributed, so the top-level
-`files` key is absent.
+The version's canonical `info.json` is produced by a **dumb recursive merge** of
+its fragments' `index.json` markers. The merger knows nothing about datasets,
+parts, or fragments — it is a generic deep JSON merge: dicts union key-by-key
+recursively; leaf values must agree across markers, and a conflict (two markers
+asserting different values for the same leaf) is a **hard error**, not silently
+resolved — nothing in the design should ever produce one, so a conflict signals a
+bug. Merging the markers above yields exactly today's
+`{ id, mime_type, dataset_name, files, parts }`. A rootless dataset is just the
+case where no root fragment contributed, so the top-level `files` key is absent.
 
 Resolved details (flag in review if any is wrong):
 
@@ -218,41 +235,47 @@ Resolved details (flag in review if any is wrong):
   `dataset_id`; the coordinator assigns it and supplies the identity scalars
   (`id`, `dataset_name`, `mime_type`) as the merge base, so they exist even when
   there is no root fragment — no on-disk skeleton file is needed.
-- **Partial location.** Each fragment writes its partial **beside its own data**:
-  a line fragment writes `parts/<flightline>.info.json` next to its
-  `parts/<flightline>.*` files, and the root fragment (when there is one) writes
-  `root.info.json` at the top level. The merger reads these partials and writes
-  the merged result to `info.json`.
-- **Linked fragments.** A linked fragment runs no pod, so the coordinator
-  synthesises its partial by copying N−1's entry for that part — whose URLs point
-  into N−1's storage (link, not copy; see [`reuse.md`](./reuse.md)).
+- **Marker location.** Each fragment's `index.json` marker lives at its
+  key-derived store path `fragments/{hash}/index.json`, listing the URLs of the
+  data files it wrote under `fragments/{hash}/{batch_id}/` (see
+  [`fragment-store.md`](./fragment-store.md)). The merger reads the markers of the
+  version's referenced fragments and writes the merged result to the version's
+  `datasets/{dataset_id}/info.json`.
+- **Linked / attached fragments.** A linked or attached fragment runs no pod of
+  its own in this version, so the coordinator takes its contribution directly from
+  the store entry it resolved to — whose marker already points at that entry's
+  store URLs (link, not copy; see [`reuse.md`](./reuse.md)). For an attached
+  fragment the merge simply waits until that in-flight entry reaches DONE.
 - **Who merges, when.** The backend performs the recursive merge after **every
-  batch has reached a terminal state and every fragment is DONE**. It is
-  metadata-only (JSON, no part bytes), so it stays within the
-  lightweight-coordinator rule. This replaces/extends today's
+  batch the version launched or attached to has reached a terminal state and every
+  referenced fragment is DONE**. It is metadata-only (JSON, no part bytes), so it
+  stays within the lightweight-coordinator rule. This replaces/extends today's
   `ProcessVersion._create_outputs` storage scan.
 
 ## State derivation and failure
 
-A fragment has no Job of its own; its state is **derived from its output
+A fragment has no Job of its own; its terminal state is **derived from its output
 artifact** once its batch's pod reaches a terminal state:
 
-- its partial `info.json` is present → fragment **DONE**;
-- its partial is absent → fragment **FAILED**.
+- its `index.json` marker is present → fragment **DONE**;
+- its marker is absent → fragment **FAILED**.
 
-This rule is only sound because of the commit-marker invariant above: the partial
-is written last and atomically, so its presence guarantees its part files are
-complete, and a mid-write crash can only leave it absent (→ FAILED, correctly),
-never present-but-premature.
+DONE (and the output location) is thus the one durable fact recorded in storage;
+whether a not-yet-done key is RUNNING or FAILED, and which batch is computing it,
+is tracked in the backend DB (see [`fragment-store.md`](./fragment-store.md),
+"Status"). This derivation is only sound because of the commit-marker invariant:
+the marker is written last and atomically, so its presence guarantees its part
+files are complete, and a mid-write crash can only leave it absent (→ FAILED,
+correctly), never present-but-premature.
 
 Deriving fragment state from the presence of its artifact — rather than from the
 pod's exit code — is what lets a single pod carry many fragments: one fragment
 failing does not condemn its batch-mates. The pod logs the error, skips that
-fragment, and the others still write their partials and are DONE. This fits the
+fragment, and the others still write their markers and are DONE. This fits the
 existing "backend scans storage for produced datasets" model (`_create_outputs`).
 (A whole-pod failure — OOM, deadline, node eviction — leaves every not-yet-run
-fragment in that batch without a partial, so they are all FAILED and re-run in the
-next version; the fragments the pod had already completed keep their partials and
+fragment in that batch without a marker, so they are all FAILED and retried on the
+next re-run; the fragments the pod had already completed keep their markers and
 are DONE.)
 
 `ProcessVersion` state is then derived from its fragments:
@@ -269,19 +292,24 @@ the `job_pre_run` / `job_completed` hooks fire once per batch. A version's cost 
 the sum over its batches — and because linked fragments launch no pod, a cheap
 re-run that re-batches only the edited parts is billed only for those pods.
 
-**Failure recovery is a new version, not an in-place retry.** A failed fragment is
-not `DONE`, so it is not linkable; re-running the process creates version N+1 in
-which the previously-failed (and any genuinely-changed) fragments run — re-batched
-afresh over `min(P, n_runnable)` pods — while everything else links to its
-last-good output. This falls straight out of the reuse rule in
-[`reuse.md`](./reuse.md), so there is no separate single-fragment retry mechanism.
+**Failure recovery is a re-run that retries the failed key in place.** A failed
+fragment's store entry is not `DONE`, so it is not linkable — but **FAILED is
+retryable, not a tombstone** (see [`fragment-store.md`](./fragment-store.md),
+"Retry"). Re-running the process resolves each fragment's key against the store
+again: the previously-failed (and any genuinely-changed) keys resolve to
+FAILED/absent and **run** — re-batched afresh over `min(P, n_runnable)` pods —
+while everything else links to its DONE entry or attaches to one still in flight.
+Because resource requests are not part of the key, "re-run with more memory"
+retries the *same* key after an OOM. The earlier framing of this as "a new version,
+not an in-place retry" is superseded: new-version and retry are the same store
+operation, so there is still no separate single-fragment retry mechanism.
 
 ## Relationship to reuse
 
-The decision of *which* fragments run and which link — the per-fragment
-memoization key and the `rerun(F)` predicate — lives entirely in
-[`reuse.md`](./reuse.md). This document provides the unit those decisions attach to
-(the `VersionFragment`), the **batching** that packs the runnable fragments into
-pods under the `parallelism` ceiling, and the machinery that runs and assembles
-them. Batching is purely an execution concern: it never changes which fragments
-run, only how many pods they are spread across.
+The decision of *which* fragments run, link or attach — the content key and its
+resolution against the store — lives in [`fragment-store.md`](./fragment-store.md)
+(identity and resolution) and [`reuse.md`](./reuse.md) (the change-detection
+rule). This document provides the **batching** that packs the launchable fragments
+into pods under the `parallelism` ceiling, and the machinery that runs and
+assembles them. Batching is purely an execution concern: it never changes which
+fragments run, only how many pods they are spread across.

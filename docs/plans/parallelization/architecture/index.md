@@ -24,6 +24,15 @@ per part — which buys two things:
 - **reuse** — on a re-run, only the fragments whose input actually changed
   recompute; the rest are linked, not copied (the win for fast iteration).
 
+A fragment is not owned by the version that requested it: it is an entry in a
+**content-addressed fragment store**, keyed by a hash of its code + parameters +
+input-part URLs. A re-run resolves each fragment against the store — **link** a
+finished result, **attach** to one another run is already computing, or **launch**
+a new one — so two re-runs of the same survey cooperate instead of clobbering,
+and a re-run started while a previous one is still in flight reuses its in-flight
+fragments rather than recomputing them. A `ProcessVersion` becomes a **manifest**
+over this store.
+
 Crucially, fan-out granularity (one fragment per part, for reuse) is **decoupled**
 from execution concurrency. The user supplies a **`parallelism`** value in the
 process's resource request — the number of pods to spread the run across — and the
@@ -61,21 +70,29 @@ producing a normal rooted dataset — today's behaviour, unchanged.
 
 ## The documents, in reading order
 
-1. [`version-fragments.md`](./version-fragments.md) — the execution model: the
+1. [`fragment-store.md`](./fragment-store.md) — the foundation: fragments are
+   entries in a **content-addressed store** keyed by code + params + input URLs,
+   not owned by a version; a version is a **manifest** of keys; re-runs resolve
+   each key to **link / attach / launch**; **FAILED is retryable**; the
+   `fragments/{hash}/{batch_id}/…` + `index.json` layout; why status lives in the
+   DB and not in a blob; and how existing processes/versions migrate (forward-only,
+   metadata-only). Read this first — the two docs below are restated in its terms.
+2. [`version-fragments.md`](./version-fragments.md) — the execution model: the
    `VersionFragment` unit (identity/reuse) vs the **batch** (execution), the
    user-set `parallelism` knob that packs fragments into a bounded number of
    sequential-looping pods (Kueue-parallelised), fan-out over parts, rootless
    output assembled by a recursive `info.json` merge, artifact-derived fragment
    state, per-batch billing, failure-as-new-version. The foundation the rest
    builds on.
-2. [`reuse.md`](./reuse.md) — which fragments run vs link: URL-identity change
-   detection, the `rerun(F)` rule, the union fragment universe, link-don't-copy.
-3. [`rootless-datasets.md`](./rootless-datasets.md) — what a rootless dataset is,
+3. [`reuse.md`](./reuse.md) — which fragments run vs link vs attach: URL-identity
+   change detection, the content-key resolution rule, the union fragment universe,
+   link-don't-copy.
+4. [`rootless-datasets.md`](./rootless-datasets.md) — what a rootless dataset is,
    where the whole survey is assembled (readers, on demand), and the `info.json`
    reference used for dataset inputs.
-4. [`grid-split.md`](./grid-split.md) — UTM-aligned fixed square cells with a
+5. [`grid-split.md`](./grid-split.md) — UTM-aligned fixed square cells with a
    margin halo, no empty cells, per-cell core bbox recorded for the blend.
-5. [`join.md`](./join.md) — rootless → rooted: match duplicates by `sounding_id`,
+6. [`join.md`](./join.md) — rootless → rooted: match duplicates by `sounding_id`,
    always blend (separable-bilinear weights from the core bboxes), re-partition by
    flightline.
 
