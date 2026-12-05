@@ -77,8 +77,8 @@ A rootless dataset in today's layout minus the root:
 
 ### Execution model fit
 Grid-split is non-fragmentable (one `root` fragment, 01) that happens to write **many
-part files + a rootless partial** (no root). The 03 machinery already supports this:
-its single `run()` writes all cell parts and a partial `info.json` with
+part files + a rootless marker** (no root). The 03 machinery already supports this:
+its single `run()` writes all cell parts and an `index.json` marker with
 `parts.<cell>` entries (including `core_bbox`) and no top-level `files`; the backend
 merge (03) yields the rootless gridded `info.json`. So **no execution-layer change** —
 only the new process type + the per-part `core_bbox` field (which the merger carries
@@ -91,7 +91,7 @@ through as an ordinary leaf).
    provenance (`cell_size`, `margin`, `crs`) at the dataset level. Confirm the exact
    keys so 08's blend reads them unambiguously. Must survive the generic recursive
    merge (03) as a plain leaf (no conflict — each cell's bbox appears in exactly one
-   partial).
+   marker).
 2. **Origin offset:** support the optional whole-cell-size offset now or defer.
    Recommend accept the parameter but default to zero offset (pure zone-origin
    alignment).
@@ -121,7 +121,7 @@ Prereq: 03 landed; sounding-links present on a test survey.
 4. **Overlap duplication:** a sounding in a margin overlap appears in >1 cell part,
    with the **same `sounding_id`** in each (carried through, not renumbered).
 5. **Core bbox correctness:** each `core_bbox` equals `[i·S,(i+1)·S]×[j·S,(j+1)·S]`;
-   it survives the backend partial merge intact.
+   it survives the backend marker merge intact.
 6. **Per-cell viewable; whole guarded:** cells view individually; the frontend does
    **not** offer an (invalid) naive whole-survey merge for the gridded dataset — it
    points to join (08).
@@ -135,7 +135,7 @@ per-cell core bboxes and carried-through `sounding_id`s.
   `deps/aem-processes/aem_processes/grid_split_process.py` (confirm module home),
   registered in `ymerflow.process_types` entry points.
 - `deps/aem-processes/aem_processes/dataset_utils.py` — allow a per-part `core_bbox`
-  (and dataset-level split provenance) in the partial `info.json` the per-part writer
+  (and dataset-level split provenance) in the `index.json` marker the per-part writer
   (03) emits; the generic merger (03, backend) carries it through unchanged.
 - `frontend/src/datamodel/dataset.js` / `webxtile.js` — gridded (overlapping) rootless
   datasets must not use the naive whole-survey part-merge (02); show a "join to view

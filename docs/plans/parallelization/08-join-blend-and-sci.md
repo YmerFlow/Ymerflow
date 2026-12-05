@@ -70,9 +70,10 @@ Join auto-selects branch by input: per-part `core_bbox` present → blend; absen
 Mark the inversion process `fragmentable = True` (03) so a version over a gridded
 input fans out **one fragment per cell part**, each inverting its cell (with its
 lateral neighbours from the margin) and writing its cell's model as a part +
-partial `info.json` (rootless gridded model output). Parallelism (04) runs cells
-concurrently — the whole point of SCI, which must be cut up to be tractable; reuse
-(05) re-inverts only changed cells on a re-run. `sounding_id` is carried from input
+`index.json` marker (rootless gridded model output). Parallelism (04) runs cells
+concurrently — the whole point of SCI, which must be cut up to be tractable; the
+store (05) re-inverts only changed cells on a re-run and attaches cells another
+in-flight re-run is already computing. `sounding_id` is carried from input
 to model output so join can match. No new inversion mechanics — it is exactly a
 fragmentable process whose parts are cells instead of flightlines.
 
@@ -136,7 +137,7 @@ rooted model; blend math matches the separable-bilinear spec; concat path intact
   weighted average, branch auto-selection; reuse `write_dataset` for the rooted,
   line-partitioned output.
 - The inversion process type(s) — declare `fragmentable`; carry `sounding_id` through;
-  write per-cell model part + partial `info.json`.
+  write per-cell model part + `index.json` marker.
 - `frontend/src/datamodel/dataset.js` — after join, gridded output is line-partitioned
   and views normally; keep the pre-join "join to view whole" guard from 07.
 

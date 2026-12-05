@@ -69,8 +69,8 @@ fragment can't consume the whole pod's deadline and starve its batch-mates.
   per batch. `ProcessVersion.recompute_state` (01) already rolls up fragments across
   batches: any non-terminal batch → version in progress; all fragments DONE → DONE;
   any FAILED → FAILED. A **whole-pod failure** (OOM/deadline/eviction) leaves every
-  not-yet-run fragment in that batch partial-less → FAILED; already-completed
-  fragments keep their partials → DONE (version-fragments.md "State derivation").
+  not-yet-run fragment in that batch marker-less → FAILED; already-completed
+  fragments keep their markers → DONE (version-fragments.md "State derivation").
 - **Billing** is per batch (01): a version's cost = sum over its batches; the
   `job_pre_run`/`job_completed` hooks fire once per batch. On a cheap re-run (05)
   that re-batches only edited parts, only those pods are billed.

@@ -31,25 +31,38 @@ in-flight work instead of duplicating it.
 
 ## The fragment key
 
-A version fragment is identified by its **content key**:
+A version fragment is identified by its **content key**, which is simply the
+**canonical hash of the per-fragment process-spec document** — the env +
+process-type + params YAML/JSON that already defines a process version. Nothing new
+to assemble: everything that determines the output is already in that document, and
+because its params reference files by **content-addressed URL** (`same URL ⟺ same
+bytes`, [`reuse.md`](./reuse.md)), hashing the document captures input-content
+identity for free.
 
-    key = hash(process_type, environment image digest, non-fragment parameters, input-part-URL-set)
+The determinants it therefore folds in:
 
-- **process_type** and **environment image digest** — the code. The image digest
-  is mandatory: output depends on the code, so an image-blind key would serve a
-  stale result after a bug-fix re-run with unchanged inputs.
-- **non-fragment parameters** — every parameter that is not a dataset fan-out
-  input (scalars, config, a whole-dataset parameter with no parts). Any change
-  re-keys *every* fragment — the coarse "non-fragment parameter changed ⇒ rerun
-  all" rule from [`reuse.md`](./reuse.md).
-- **input-part-URL-set** — the set of input part URLs this fragment consumes
-  across all dataset parameters, for its part. An absent/empty part contributes
-  no URL, so present-vs-absent changes the key.
+- **the code** — `process_type` and the **environment** reference. The environment
+  must pin **immutable code** (a new build ⇒ a new environment the spec points at), so
+  that a bug-fix re-run with unchanged inputs flips the hash rather than serving a
+  stale result.
+- **the non-fragment parameters** — scalars, config, a whole-dataset parameter with
+  no parts. They are shared across a version's fragments, so any change re-keys
+  *every* fragment — the coarse "non-fragment parameter changed ⇒ rerun all" rule.
+- **the input part URLs** — the dataset params. An absent/empty part contributes no
+  URL, so present-vs-absent changes the key.
 
-Deliberately **excluded**: the resource requests (`cpu`, `memory`,
-`parallelism`). They do not affect output — and excluding them is exactly what
-makes "re-run with more memory" resolve to the **same** key, retrying the failed
+Deliberately **not in the document**, hence excluded: the resource requests (`cpu`,
+`memory`, `parallelism`). They do not affect output — and excluding them is exactly
+what makes "re-run with more memory" resolve to the **same** key, retrying the failed
 fragment rather than forking a new one (see Retry).
+
+**Per-fragment narrowing** is the one subtlety. The version-level spec references
+each dataset by its `info.json` URL (the manifest); at fan-out the coordinator
+narrows each dataset param to *that part's* file URL(s). The key is the hash of **that
+narrowed doc**, so the env/type/non-fragment params form a common prefix across a
+version's fragments (change one ⇒ all re-key) while only the narrowed part URLs differ
+(change one part's URL ⇒ only that fragment re-keys). The doc must be serialized
+**canonically** (stable key order/whitespace) so logically-equal specs hash equal.
 
 The key replaces the `(process_id, version, part_path)` identity in
 [`version-fragments.md`](./version-fragments.md): a fragment belongs to the
@@ -110,13 +123,21 @@ operation (resolve key → FAILED → relaunch the entry).
 
 ## On-disk layout
 
-A fragment's outputs live under a path derived from its key:
+A fragment's input and outputs live under a path derived from its key:
 
     fragments/{hash}/
-        {batch_id}/            one dir per attempt — that attempt's data files
+        task.json             the hashed input (spec doc) — hash(task.json) == {hash}
+        {batch_id}/           one dir per attempt — that attempt's data files
             <part files…>
-        index.json             the commit marker: written once, by the winner
+        index.json            the commit marker: written once, by the winner
 
+- **`task.json` is the hashed input** — the canonical per-fragment spec doc from which
+  `{hash}` was computed (so `hash(task.json) == {hash}`, a cheap integrity check and
+  the answer to "why did this key match?"). The coordinator writes it at launch; it is
+  immutable and content-addressed, so a concurrent second attempt writes byte-identical
+  bytes (overwrite is a no-op — no CAS needed). The URLs it contains are the auth-free
+  `/files/...` URLs, so it holds no secrets. Together with `index.json` this makes the
+  store **self-describing on disk**: input *and* output at a key-derived path.
 - **Attempts are keyed by batch id** — the UUID the coordinator already mints per
   Kubernetes Job — **not a sequential counter**. A fresh attempt gets a fresh
   `{batch_id}/`: no counter to read-modify-write, no enumeration. Failed attempts
@@ -160,9 +181,10 @@ S3/MinIO** — an object store with neither an atomic rename nor a link primitiv
 
 The store splits **durable fact** from **live status**:
 
-- **In storage (`fragments/{hash}/index.json`)** — the single durable fact: *this
-  fragment is DONE and here are its output URLs*. Its presence makes the
-  successful set of the store self-describing from blob storage alone.
+- **In storage** — the immutable facts: the **input** (`task.json`, written at
+  launch) and, on success, the **output** (`index.json` present ⟺ *this fragment is
+  DONE and here are its output URLs*). Together they make the store self-describing
+  from blob storage alone.
 - **In the backend database** — everything mutable or live: whether a key is
   RUNNING or FAILED, which batch is computing it, and the batch's `k8s_job_name` /
   `started_at` / `completed_at` / deadline / log tracking / billing clock.

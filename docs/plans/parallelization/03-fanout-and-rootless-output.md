@@ -17,9 +17,15 @@ all fragments.
 Let a process declare itself **fragmentable**. For such a process, a version **fans
 out into one `VersionFragment` per input part**; a single pod loops over the
 fragments, each calling `run()` for its part and writing its slice of the output plus
-an **atomic partial `info.json`**; the backend **recursively merges** the partials
-into the canonical `info.json`, producing a **rootless** dataset. Non-fragmentable
-processes keep the single-root-fragment path from 01, unchanged.
+an **atomic per-fragment `index.json` marker**; the backend **recursively merges** the
+markers into the canonical dataset `info.json`, producing a **rootless** dataset.
+Non-fragmentable processes keep the single-root-fragment path from 01, unchanged.
+
+Here every fragment **runs** (no store, no reuse) and writes beside the version's
+dataset dir. [05](./05-fragment-reuse.md) relocates both the data files and the
+`index.json` marker into the content-addressed store at `fragments/{hash}/` and adds
+link/attach/launch resolution; the merge, manifest and rootless shape below are
+otherwise unchanged by that move.
 
 ## Today (confirmed in code)
 
@@ -32,7 +38,7 @@ processes keep the single-root-fragment path from 01, unchanged.
 - `DatasetWriter` (`aem-processes/.../dataset_utils.py`) writes `root.*`, `parts/<slug>.*`,
   and a **complete** `info.json` `{id, mime_type, dataset_name, files, parts}` in one
   `write()` (`:78-83`, `write_info:235`). Part slug = `slugify(str(line_id))`
-  (`write_parts:199-210`). There is **no partial-info.json / merge** today.
+  (`write_parts:199-210`). There is **no per-part marker / merge** today.
 - `_create_outputs` (`backend/models/process.py:1315`) scans
   `processes/{id}/{version}/datasets/*/` and reads each complete `info.json` into a
   `Dataset.parts` = `{files, parts}` row.
@@ -76,33 +82,35 @@ Replacing "build one Job" for a fragmentable version:
 - Create one `VersionFragment` per part. In this plan **all** fragments run (no
   reuse) and go into **one `Batch`** (one pod); multi-batch is 04.
 
-### 4. Runner: loop over a fragment list + atomic partial `info.json`
+### 4. Runner: loop over a fragment list + atomic `index.json` marker
 - **Protocol change:** the batch pod receives an **ordered list** of per-fragment
   parameter sets (each `{part_path, parameters}`) instead of a single
   `PARAMETERS_JSON` — e.g. a new `FRAGMENTS_JSON` env var (degenerate =
   single-element list, which is how 01's non-fragmentable processes run too, so the
   loop is uniform). The runner loops, calling `process_class.run(...)` once per
   fragment through the existing `localize_urls` machinery, unchanged.
-- **Each fragment writes only its slice** of the dataset dir and a **partial
-  `info.json` beside its data** (version-fragments.md "Output layout and assembly"):
-  - a line fragment `L050` → `parts/L050.info.json` =
+- **Each fragment writes only its slice** of the dataset dir and its **`index.json`
+  marker beside its data** (version-fragments.md "Output layout and assembly"):
+  - a line fragment `L050` → `parts/L050.index.json` =
     `{ "parts": { "L050": { "files": {…} } } }`;
-  - the root fragment (degenerate) → `root.info.json` = `{ "files": {…} }`.
-- **The partial is the commit marker:** written **last** (after all its part files
+  - the root fragment (degenerate) → `root.index.json` = `{ "files": {…} }`.
+  (05 relocates these to `fragments/{hash}/index.json`; the marker content is the
+  same.)
+- **The marker is the commit marker:** written **last** (after all its part files
   are durably written) and **atomically** (temp-then-rename). This is a hard
   requirement on every fragmentable `run()`. A crash can then only ever *drop* a
-  partial, never leave a premature one — which is what makes "absent partial ⟹
+  marker, never leave a premature one — which is what makes "absent marker ⟹
   FAILED" sound.
 - Per-pod setup (credential re-mint + refresher subprocess) runs **once per pod**,
   not per fragment (one refresher for the batch).
 - A fragment whose `run()` raises is logged (traceback to pod logs, never swallowed)
-  and **skipped**; the pod continues. It writes no partial → it is FAILED.
+  and **skipped**; the pod continues. It writes no marker → it is FAILED.
 
-### 5. `DatasetWriter` split: per-part write + partial
+### 5. `DatasetWriter` split: per-part write + marker
 `DatasetWriter` today writes root + all parts + one complete `info.json`. Refactor so
-a fragmentable process writes **one part** and its **partial info.json**:
+a fragmentable process writes **one part** and its **`index.json` marker**:
 - Add a mode (or a sibling writer) that, given one part's slug + data, writes
-  `parts/<slug>.*` and `parts/<slug>.info.json` (the partial), and writes **no
+  `parts/<slug>.*` and `parts/<slug>.index.json` (the marker), and writes **no
   root**. The shared `dataset_id` and the identity scalars (`id`, `dataset_name`,
   `mime_type`) are supplied by the coordinator as the **merge base** so they exist
   even with no root fragment (version-fragments.md "Shared dataset identity").
@@ -113,24 +121,24 @@ a fragmentable process writes **one part** and its **partial info.json**:
 
 ### 6. Backend: recursive merge → canonical `info.json`
 - After the batch reaches a terminal state and every fragment is DONE, the backend
-  performs a **dumb recursive JSON merge** of all partials
-  (`parts/<slug>.info.json` + `root.info.json` if any) into `info.json`
+  performs a **dumb recursive JSON merge** of all fragment markers
+  (`parts/<slug>.index.json` + `root.index.json` if any) into the dataset `info.json`
   (version-fragments.md "Output layout and assembly"): dicts union key-by-key; a leaf
   **conflict is a hard error** (signals a bug). The merge base carries the identity
-  scalars. A rootless dataset is just the case where no root partial contributed, so
+  scalars. A rootless dataset is just the case where no root marker contributed, so
   the top-level `files` key is absent.
 - This **replaces/extends** `_create_outputs`' single-`info.json` read: the backend
-  now assembles `info.json` from partials first (metadata-only, JSON, no part bytes —
-  stays within the lightweight-coordinator rule), then creates the `Dataset` row as
-  today.
+  now assembles `info.json` from the markers first (metadata-only, JSON, no part
+  bytes — stays within the lightweight-coordinator rule), then creates the `Dataset`
+  row as today.
 
 ### 7. Fragment state from artifact
-A fragment's state is derived from its **partial's presence** once the batch pod is
-terminal: partial present → DONE; absent → FAILED. This (not the pod exit code) is
+A fragment's state is derived from its **marker's presence** once the batch pod is
+terminal: marker present → DONE; absent → FAILED. This (not the pod exit code) is
 what lets one pod carry many fragments — one failing fragment doesn't condemn its
 batch-mates. The version rolls up via 01's `recompute_state`. (In 01 the degenerate
-fragment derived state from the pod status; here that generalizes to partial
-presence. Keep both consistent: a single-fragment pod's partial presence == its
+fragment derived state from the pod status; here that generalizes to marker
+presence. Keep both consistent: a single-fragment pod's marker presence == its
 success.)
 
 ## Design decisions to confirm
@@ -161,23 +169,23 @@ Prereq: 01 + 02 landed. Make the processing step fragmentable (decision 3).
    `run()`; output is a normal **rooted** dataset identical to today (the degenerate
    path still writes a root). Confirms non-fragmentable behaviour is preserved.
 2. **Multi-flightline fan-out:** run it on a 10+ flightline survey → 10+ fragments in
-   one pod (sequential), each writes `parts/<slug>.*` + `parts/<slug>.info.json`; the
-   backend merges the partials into one `info.json` with all parts and **no root**
+   one pod (sequential), each writes `parts/<slug>.*` + `parts/<slug>.index.json`; the
+   backend merges the markers into one `info.json` with all parts and **no root**
    (rootless). The `Dataset` row's `parts` has `parts` populated and `files`
    absent/empty.
 3. **Viewable (uses 02):** the rootless output renders as a whole in the frontend
    (parts merged client-side) and per-part; `url` is null and nothing crashes.
-4. **Partial-as-commit-marker:** kill the pod mid-run (e.g. deadline) after some
-   partials are written → the completed fragments are DONE (their partials present),
-   the rest FAILED (no partial); the version is FAILED; **no partial points at a
+4. **Marker-as-commit-marker:** kill the pod mid-run (e.g. deadline) after some
+   markers are written → the completed fragments are DONE (their markers present),
+   the rest FAILED (no marker); the version is FAILED; **no marker points at a
    truncated part** (atomic-last invariant). Re-running (a new version) reproduces
    the full output.
 5. **One refresher per pod:** on a short-lived-credential backend, confirm exactly
    one refresher subprocess per pod regardless of fragment count.
-6. **Conflict is loud:** (unit) feed the merger two partials asserting different leaf
+6. **Conflict is loud:** (unit) feed the merger two markers asserting different leaf
    values → hard error, not silent resolution.
 
-Pass = fan-out produces a correct rootless dataset, viewable via 02, with partial-
+Pass = fan-out produces a correct rootless dataset, viewable via 02, with
 commit-marker semantics and single-fragment regression intact.
 
 ## Affected files
@@ -185,12 +193,12 @@ commit-marker semantics and single-fragment regression intact.
 - `deps/Ymerflow-process-sdk/ymerflow_runner/runner.py` — fragment-list protocol +
   per-fragment `run()` loop + skip-on-error; one refresher per pod.
 - `deps/aem-processes/aem_processes/dataset_utils.py` — per-part write + atomic
-  partial `info.json` (`write_part_fragment`); keep whole-dataset `write()`.
+  `index.json` marker (`write_part_fragment`); keep whole-dataset `write()`.
 - The chosen first fragmentable process type (decision 3) — declare `fragmentable`,
   handle empty parts.
 - `backend/models/process.py` — fan-out in `run_task` (enumerate parts from input
-  manifests, narrow per fragment, create fragments, one batch); recursive partial
-  merge replacing/extending `_create_outputs`; fragment-state-from-partial.
+  manifests, narrow per fragment, create fragments, one batch); recursive marker
+  merge replacing/extending `_create_outputs`; fragment-state-from-marker.
 - `backend/models/dataset.py` — expose the `info.json` URL as the input reference.
 - `frontend/src/jsoneditor/DatasetSelector.jsx` — commit the `info.json` URL.
 

@@ -50,15 +50,20 @@ Two new tables; the execution/billing columns **move off `ProcessVersion` onto
 
 ### `VersionFragment`
 
-Identity `(process_id, version, part_path)` — see
-[version-fragments.md "Identity"](./architecture/version-fragments.md). In this plan
-`part_path` is always the sentinel `root`. Columns:
+In this plan a fragment is addressed by `(process_id, version, part_path)` with
+`part_path` always the sentinel `root`. Its **stored content-key identity** — the key
+that makes a fragment an entry in a content-addressed store shared across versions —
+arrives in [05](./05-fragment-reuse.md) (see
+[fragment-store.md](./architecture/fragment-store.md) and
+[version-fragments.md "Identity"](./architecture/version-fragments.md)); here there is
+no store and no reuse, so a fragment is just a per-version row. Columns:
 
 - `id` PK, `process_version_id` FK, `part_path` (String), `state`
   (`ProcessState`-valued: QUEUED/STARTING/RUNNING/DONE/FAILED), `batch_id` FK
-  nullable (a linked fragment — 05 — has none; here always set).
-- Memo-key columns (`consumed_input_urls`, etc.) are **not** added here — they land
-  in [05](./05-fragment-reuse.md). This plan adds only identity + state + batch link.
+  nullable (a linked/attached fragment — 05 — has none; here always set).
+- Content-key / store-location columns (`content_key`, output location,
+  `consumed_input_urls`, …) are **not** added here — they land in
+  [05](./05-fragment-reuse.md). This plan adds only addressing + state + batch link.
 
 ### `Batch`
 
@@ -100,7 +105,12 @@ is reworked to go through it.
   `refresh_token_hash`, `last_monitored_at`, `log_*` into the batch and setting the
   fragment `state` from the version `state`. Drop the moved columns from
   `process_versions` **after** backfill. Historical terminal versions get a DONE/
-  FAILED fragment so reads are uniform.
+  FAILED fragment so reads are uniform. This is the first half of the **forward-only,
+  metadata-only migration** in [fragment-store.md "Migration"](./architecture/fragment-store.md)
+  (recast legacy versions as single root fragments in place — **no bytes moved**); 05
+  completes it by adding the content-key/location columns and backfilling legacy
+  fragments with **no key** and their output location left at the existing
+  `processes/{id}/{version}/datasets/…` path.
 
 ### Orchestration
 - `run_task` (`process.py:1077`): after the pre-run billing + resolution, create the
@@ -115,7 +125,7 @@ is reworked to go through it.
   derives the **fragment** state from the batch pod's terminal status (success →
   fragment DONE; failure → FAILED), runs `job_completed` billing per batch, then
   calls `recompute_state` to roll the version up. `_create_outputs` is unchanged
-  (one dataset scan per version, as today — the per-fragment partial/merge model is
+  (one dataset scan per version, as today — the per-fragment marker/merge model is
   [03](./03-fanout-and-rootless-output.md)).
 - Cancel endpoint (`routers/processes.py`): delete the version's batch Job(s). One
   batch now; the loop-over-all-batches generalization is [04](./04-parallelism-batching.md).
@@ -182,9 +192,11 @@ cancel, and restart-recovery; fail = any divergence.
 
 ## Not doing (deferred to later plans)
 
-- No fan-out, no multiple fragments, no rootless output, no partial `info.json`
-  merge (→ [03](./03-fanout-and-rootless-output.md)).
+- No fan-out, no multiple fragments, no rootless output, no per-fragment `index.json`
+  marker merge (→ [03](./03-fanout-and-rootless-output.md)).
 - No `parallelism`/multi-batch (→ [04](./04-parallelism-batching.md)).
-- No reuse/link-don't-copy/memo keys (→ [05](./05-fragment-reuse.md)).
+- No content-addressed store — no content key, no link/attach/launch resolution, no
+  retryable-in-place failure, no `fragments/{hash}/` layout (→
+  [05](./05-fragment-reuse.md)).
 - Not fixing the pre-existing cancel-leaves-Kueue-Workload orphan defect (explicitly
   out of scope per version-fragments.md).
