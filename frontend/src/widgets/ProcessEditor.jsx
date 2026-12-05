@@ -10,6 +10,7 @@ import { AuthContext } from '../AuthContext';
 import TagSelector from './FlowView/TagSelector';
 import ProcessTypeSelect, { typeTitle } from './ProcessTypeSelect';
 import ProcessDefaultSelect from './ProcessDefaultSelect';
+import ProcessCodeModal from './ProcessCodeModal';
 import EnvironmentSelect from './EnvironmentSelect';
 import { hooks } from '../plugins/hooks';
 import { useDatasetDrop } from '../dnd/datasetDnd';
@@ -39,6 +40,22 @@ const cleanFormData = (data) => {
     return obj;
   };
   return clean(data);
+};
+
+// Resolve a {id?, name?, ...} reference (as it appears in the "edit as code" YAML) against a
+// loaded list of rows: by id if an id is present, else by name. Extra fields on the reference
+// (e.g. a cluster's read-only max_cpu_cores) are ignored — only id/name drive the lookup.
+const resolveRow = (rows, ref) => {
+  if (!ref || !rows) return null;
+  if (ref.id != null) {
+    const byId = rows.find(r => r.id === ref.id);
+    if (byId) return byId;
+  }
+  if (ref.name != null) {
+    const byName = rows.find(r => r.name === ref.name);
+    if (byName) return byName;
+  }
+  return null;
 };
 
 // The environments list from the backend is unordered, so "newest" is derived
@@ -75,6 +92,7 @@ export default function ProcessEditor() {
   const [deadlineMinutes, setDeadlineMinutes] = useState(60);
   const [clusterId, setClusterId] = useState(null);
   const [showResourceModal, setShowResourceModal] = useState(false);
+  const [showCodeModal, setShowCodeModal] = useState(false);
 
   const { data: types = {}, isLoading: typesLoading } = useEnvironmentProcessTypes(localEnvironment);
   const createProcessMutation = useCreateProcess();
@@ -286,6 +304,59 @@ export default function ProcessEditor() {
     setDeadlineMinutes(nextDeadline);
   };
 
+  // The version body as the "edit as code" modal shows it. Matches the ProcessInfo widget's
+  // shape (merged process + version object: `environment`/`cluster`/`tags` as objects, not
+  // `environment_id`/`cluster_id`/`tag_names`) so a version dumped by ProcessInfo can be
+  // pasted straight into the modal. Full objects (with names) are looked up from context for
+  // readability; falls back to id-only if the referenced row isn't loaded.
+  const buildCodeBody = () => {
+    const env = environments?.find(e => e.id === localEnvironment);
+    const cluster = clusters.find(c => c.id === clusterId);
+    return {
+      type: localType,
+      environment: env ? { id: env.id, name: env.name } : (localEnvironment ? { id: localEnvironment } : null),
+      parameters: cleanFormData(formData) || {},
+      resource_requests: {
+        cpu: `${Math.floor(cpuCores * 1000)}m`,
+        memory: `${memoryGb}Gi`,
+        "ephemeral-storage": "10Gi",
+      },
+      deadline_seconds: deadlineMinutes * 60,
+      cluster: cluster ? { id: cluster.id, name: cluster.name } : null,
+      tags: selectedTags.map(t => ({ name: t.name })),
+    };
+  };
+
+  // Apply an edited version body (from the "Edit as code" modal) back into editor state.
+  // Accepts the ProcessInfo shape (`environment`/`cluster`/`tags` objects) as well as the
+  // process-default shape (`environment_id`/`cluster_id`/`tag_names`). Environment, cluster and
+  // tags are looked up against the loaded lists by id if an id is present, else by name; all
+  // other fields on those objects (a cluster's read-only maxima, etc.) are ignored. Resources
+  // are parsed the same way as the version-sync effect. No clamping to cluster maxima —
+  // submit-time validation enforces the real per-cluster limits.
+  const handleApplyCode = (body) => {
+    setLocalType(body.type);
+
+    const envRef = body.environment ?? (body.environment_id != null ? { id: body.environment_id } : null);
+    const env = resolveRow(environments, envRef);
+    setLocalEnvironment(env?.id ?? envRef?.id ?? null);
+
+    setFormData(body.parameters || {});
+    if (body.resource_requests) {
+      const cpuStr = body.resource_requests.cpu ?? "1000m";
+      setCpuCores(cpuStr.endsWith('m') ? parseInt(cpuStr) / 1000 : parseFloat(cpuStr));
+      setMemoryGb(parseFloat(body.resource_requests.memory ?? "2Gi"));
+    }
+    if (body.deadline_seconds != null) setDeadlineMinutes(body.deadline_seconds / 60);
+
+    const clusterRef = body.cluster ?? (body.cluster_id != null ? { id: body.cluster_id } : null);
+    const cluster = resolveRow(clusters, clusterRef);
+    setClusterId(cluster?.id ?? clusterRef?.id ?? null);
+
+    const tagRefs = body.tags ?? (body.tag_names ? body.tag_names.map(name => ({ name })) : []);
+    setSelectedTags(tagRefs.map(ref => resolveRow(projectTags, ref)).filter(Boolean));
+  };
+
   const handleSubmit = ({ formData: submittedData }) => {
     const cleanedData = cleanFormData(submittedData);
     const resourceRequests = {
@@ -344,6 +415,11 @@ export default function ProcessEditor() {
             {isExisting && (
               <Button variant="outline-primary" size="sm" onClick={handleCreateNew}>
                 Create new
+              </Button>
+            )}
+            {localType && (
+              <Button variant="outline-secondary" size="sm" onClick={() => setShowCodeModal(true)}>
+                <i className="fa fa-code me-2" />Edit as code…
               </Button>
             )}
             {isExisting && (versionObj.state === 'queued' || versionObj.state === 'starting' || versionObj.state === 'running') && (
@@ -514,6 +590,15 @@ export default function ProcessEditor() {
           validator={validator}
           onChange={e => setFormData(cleanFormData(e.formData))}
           onSubmit={handleSubmit}
+        />
+      )}
+
+      {localType && (
+        <ProcessCodeModal
+          show={showCodeModal}
+          onHide={() => setShowCodeModal(false)}
+          body={buildCodeBody()}
+          onApply={handleApplyCode}
         />
       )}
 
