@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent } from './processRef';
+import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent,
+  relativeProcessPathFromCurrent, toPinnedPath, toRelativePath } from './processRef';
 
 // A small completed chain: import → process → inversion.
 //   import   v1  outputs { raw }
@@ -126,5 +127,59 @@ describe('relativeDatasetPathFromCurrent', () => {
   it('is null when the target is unreachable', () => {
     const lone = { id: 'x', name: 'X', versions: [{ version: 1, state: 'done', outputs: { o: 'u/o' }, dependencies: [] }] };
     expect(relativeDatasetPathFromCurrent(active, [...processes, lone], 'x', 1, 'o')).toBe(null);
+  });
+});
+
+describe('relativeProcessPathFromCurrent', () => {
+  it('returns bare current for the active version itself (zero hop)', () => {
+    expect(relativeProcessPathFromCurrent(active, processes, 'inv', 1)).toBe('current');
+  });
+  it('walks one input hop upstream', () => {
+    expect(relativeProcessPathFromCurrent(active, processes, 'proc', 1)).toBe('current.model');
+  });
+  it('walks two input hops upstream', () => {
+    expect(relativeProcessPathFromCurrent(active, processes, 'import', 1)).toBe('current.model.data');
+  });
+  it('is null when the target is unreachable', () => {
+    expect(relativeProcessPathFromCurrent(active, processes, 'import', 2)).toBe(null);
+  });
+});
+
+describe('toPinnedPath / toRelativePath round-trips', () => {
+  // process mode
+  it('pins a relative process path to <proc>.<ver>', () => {
+    expect(toPinnedPath('current.model', active, processes, 'process')).toBe('Process.1');
+  });
+  it('unpins a <proc>.<ver> process path reachable from current', () => {
+    expect(toRelativePath('Process.1', active, processes, 'process')).toBe('current.model');
+  });
+  it('process round-trip is stable', () => {
+    const pinned = toPinnedPath('current.model.data', active, processes, 'process');
+    expect(pinned).toBe('Import.1');
+    expect(toRelativePath(pinned, active, processes, 'process')).toBe('current.model.data');
+  });
+
+  // dataset mode (output terminal)
+  it('pins a relative dataset path to <proc>.<ver>.<ds>', () => {
+    expect(toPinnedPath('current.smooth_model', active, processes, 'dataset')).toBe('INV (ar 1,0).1.smooth_model');
+  });
+  it('unpins a <proc>.<ver>.<ds> dataset path back to current.*', () => {
+    expect(toRelativePath('Process.1.processed', active, processes, 'dataset')).toBe('current.model.processed');
+  });
+
+  // column mode preserves the tail
+  it('pins/unpins a column path preserving the .<col> tail', () => {
+    const pinned = toPinnedPath('current.smooth_model.rho', active, processes, 'column');
+    expect(pinned).toBe('INV (ar 1,0).1.smooth_model.rho');
+    expect(toRelativePath(pinned, active, processes, 'column')).toBe('current.smooth_model.rho');
+  });
+
+  // null cases
+  it('toPinnedPath is null for an unresolvable value', () => {
+    expect(toPinnedPath('current.nope', active, processes, 'dataset')).toBe(null);
+  });
+  it('toRelativePath is null when the target version is unreachable (locked pinned)', () => {
+    const lone = { id: 'x', name: 'X', versions: [{ version: 1, state: 'done', outputs: { o: 'u/o' }, dependencies: [] }] };
+    expect(toRelativePath('X.1.o', active, [...processes, lone], 'dataset')).toBe(null);
   });
 });

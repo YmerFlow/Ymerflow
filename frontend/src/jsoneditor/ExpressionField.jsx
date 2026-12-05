@@ -3,7 +3,9 @@ import DatasetColumnCombobox from './DatasetColumnCombobox';
 
 export default function ExpressionField(props) {
   const { schema, formData, onChange, registry, fieldPathId } = props;
-  const isComputation = typeof formData === 'object' && formData !== null;
+  // A computation is a plain object. An array is a multi-value column reference (a list
+  // of alternative path strings), which stays in column mode — not a computation.
+  const isComputation = typeof formData === 'object' && formData !== null && !Array.isArray(formData);
   const [mode, setMode] = useState(isComputation ? 'computation' : 'column');
 
   const computationSchemas = (schema._expressionAnyOf || schema.anyOf || []).filter(s => s.type === 'object');
@@ -46,7 +48,7 @@ export default function ExpressionField(props) {
         {toggleBtn}
         <div style={{ flex: 1 }}>
           <DatasetColumnCombobox
-            value={typeof formData === 'string' ? formData : ''}
+            value={typeof formData === 'string' || Array.isArray(formData) ? formData : ''}
             onChange={handleDirectChange}
             mode="column"
           />

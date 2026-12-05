@@ -178,19 +178,19 @@ export function versionChildren(versionObj, processes) {
   return { outputs, inputs };
 }
 
-// The inverse of resolveDatasetPath: the shortest "current.<in>…<out>" string that
-// resolves to the given (targetProcessId, targetVersion) output, or null when that
-// version is unreachable from the active version along the input graph. A BFS over
-// the same dependency edges in reverse — each dep of version V is an edge
+// The inverse of resolveProcessPath: the shortest "current.<in>…" process path that
+// resolves to the given (targetProcessId, targetVersion), or null when that version is
+// unreachable from the active version along the input graph. A BFS over the same
+// dependency edges in reverse — each dep of version V is an edge
 // V --encodeSeg(target_param_name)--> producer — traversing only `done` versions.
-// `encodedOutputName` is the already-encoded output segment to append.
-export function relativeDatasetPathFromCurrent(activeProcess, processes, targetProcessId, targetVersion, encodedOutputName) {
+// Zero hop (the active version itself) is the bare "current".
+export function relativeProcessPathFromCurrent(activeProcess, processes, targetProcessId, targetVersion) {
   if (!activeProcess) return null;
   const byId = byIdMap(processes);
   const startProc = byId.get(activeProcess.processId);
   const startVer = startProc?.versions?.find(v => v.version === activeProcess.version);
   if (!startVer) return null;
-  const build = segs => ['current', ...segs, encodedOutputName].join('.');
+  const build = segs => ['current', ...segs].join('.');
   if (activeProcess.processId === targetProcessId && activeProcess.version === targetVersion) {
     return build([]);
   }
@@ -215,4 +215,50 @@ export function relativeDatasetPathFromCurrent(activeProcess, processes, targetP
     frontier = nextFrontier;
   }
   return null;
+}
+
+// The inverse of resolveDatasetPath: the shortest "current.<in>…<out>" string that
+// resolves to the given (targetProcessId, targetVersion) output, or null when that
+// version is unreachable. The process-path prefix is relativeProcessPathFromCurrent;
+// `encodedOutputName` is the already-encoded output segment appended to it.
+export function relativeDatasetPathFromCurrent(activeProcess, processes, targetProcessId, targetVersion, encodedOutputName) {
+  const base = relativeProcessPathFromCurrent(activeProcess, processes, targetProcessId, targetVersion);
+  return base == null ? null : `${base}.${encodedOutputName}`;
+}
+
+// ── Pin / unpin a single path ───────────────────────────────────────────────────
+//
+// Convert one committed reference entry between its pinned-absolute and relative
+// (current.*) forms, preserving any part/column tail. `mode` ('process' vs
+// 'dataset'/'column') disambiguates an input-chain value that resolves both ways:
+// in process mode it names the producer version, otherwise its terminal dataset.
+// Each returns null when the transform does not apply (value unresolvable, or — for
+// unpin — the target version is unreachable from current), which disables the toggle.
+
+// The pinned-absolute form: "<proc>.<ver>" (process mode) or
+// "<proc>.<ver>.<ds>[.<tail>]" (dataset/column mode).
+export function toPinnedPath(value, activeProcess, processes, mode) {
+  if (mode === 'process') {
+    const pp = resolveProcessPath(value, activeProcess, processes);
+    return pp ? `${encodeSeg(pp.process.name)}.${pp.version}` : null;
+  }
+  const dp = resolveDatasetPath(value, activeProcess, processes);
+  if (!dp) return null;
+  const tail = String(value).split('.').slice(dp.consumed);
+  const head = `${encodeSeg(dp.process.name)}.${dp.version}.${encodeSeg(dp.datasetName)}`;
+  return tail.length ? `${head}.${tail.join('.')}` : head;
+}
+
+// The relative "current.*" form, the inverse of toPinnedPath.
+export function toRelativePath(value, activeProcess, processes, mode) {
+  if (mode === 'process') {
+    const pp = resolveProcessPath(value, activeProcess, processes);
+    return pp ? relativeProcessPathFromCurrent(activeProcess, processes, pp.processId, pp.version) : null;
+  }
+  const dp = resolveDatasetPath(value, activeProcess, processes);
+  if (!dp) return null;
+  const rel = relativeDatasetPathFromCurrent(activeProcess, processes, dp.process.id, dp.version, encodeSeg(dp.datasetName));
+  if (rel == null) return null;
+  const tail = String(value).split('.').slice(dp.consumed);
+  return tail.length ? `${rel}.${tail.join('.')}` : rel;
 }

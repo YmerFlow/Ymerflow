@@ -9,6 +9,12 @@
 // dataset and tells us `consumed`, the number of leading segments forming the process-path +
 // terminal dataset; the segment just past it is the part/column tail handled below.
 //
+// A reference field may hold a single path string (as described here) or an ordered array of
+// alternatives tried in order (see datamodel/pathList.js); each alternative can be flipped
+// between its pinned-absolute and relative (current.*) forms with the combobox's inline pin
+// toggle. PlotView collapses that array to its first-resolving alternative before any of this
+// code runs (widgets/PlotView/multiValuePaths.js), so everything below still sees one string.
+//
 // A part's name is its line's name, so by default a pinned path follows the selected line: it
 // shows the pinned dataset's part with the selected part's name, or every part when "all" is
 // selected. With no such part the panel stays empty and says so. A tail segment that names one

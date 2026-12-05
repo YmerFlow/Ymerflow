@@ -2,15 +2,117 @@ import React, { useState, useContext, useRef, useEffect, useMemo } from 'react';
 import { ProcessContext } from '../ProcessContext';
 import { loadDataset } from '../datamodel/dataset';
 import { encodeSeg } from '../datamodel/datasetPath';
-import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent, versionChildren } from '../datamodel/processRef';
+import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent, versionChildren,
+  toPinnedPath, toRelativePath } from '../datamodel/processRef';
+import { asList, normalizeOut } from '../datamodel/pathList';
 import { useSearchDatasets } from '../datamodel/useQueries';
 import { datasetMatchesMediatypes } from './mediatypeMatch';
 import { useDatasetDrop } from '../dnd/datasetDnd';
 import { useDatasetLookup } from '../dnd/useDroppedDataset';
 import DatasetDropMenu from '../dnd/DatasetDropMenu';
 
+// One editable autocomplete input + its dropdown, over a single committed entry.
+// It owns its own text buffer / options / open state; `buildOptions` and
+// `triggerLazyLoad` come from the parent (they read shared lazy-load / media state).
+// A value is committed by selecting an option or pressing Enter — `onCommit(path)`.
+// `clearOnCommit` empties the field after a commit (the trailing "add" row).
+function ComboRow({ value, placeholder, buildOptions, triggerLazyLoad, onCommit, clearOnCommit }) {
+  const [inputValue, setInputValue] = useState(value || '');
+  const [options, setOptions] = useState([]);
+  const [open, setOpen] = useState(false);
+  const wrapperRef = useRef(null);
+
+  useEffect(() => { setInputValue(value || ''); }, [value]);
+
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (wrapperRef.current && !wrapperRef.current.contains(e.target)) setOpen(false);
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const commit = (val) => {
+    if (!val || val.endsWith('.<column>')) return;
+    setOpen(false);
+    if (clearOnCommit) setInputValue('');
+    onCommit(val);
+  };
+  const handleInputChange = (e) => {
+    const val = e.target.value;
+    setInputValue(val);
+    setOptions(buildOptions(val));
+    setOpen(true);
+    triggerLazyLoad(val);
+  };
+  const handleFocus = () => { setOptions(buildOptions(inputValue)); setOpen(true); };
+  const handleKeyDown = (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(inputValue); } };
+
+  return (
+    <div ref={wrapperRef} style={{ position: 'relative', flex: 1 }}>
+      <input
+        type="text"
+        value={inputValue}
+        placeholder={placeholder}
+        onChange={handleInputChange}
+        onFocus={handleFocus}
+        onKeyDown={handleKeyDown}
+        style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px', padding: '4px 6px', border: '1px solid #ced4da', borderRadius: '4px' }}
+      />
+      {open && options.length > 0 && (
+        <ul style={{
+          position: 'absolute', top: '100%', left: 0, right: 0, maxHeight: 220, overflowY: 'auto',
+          background: 'white', border: '1px solid #ced4da', borderRadius: '0 0 4px 4px',
+          margin: 0, padding: 0, listStyle: 'none', zIndex: 1050, boxShadow: '0 2px 6px rgba(0,0,0,0.12)',
+        }}>
+          {options.map((opt, i) => (
+            <li
+              key={i}
+              onMouseDown={(e) => { e.preventDefault(); commit(opt); }}
+              style={{
+                padding: '4px 8px',
+                cursor: opt.endsWith('.<column>') ? 'default' : 'pointer',
+                fontFamily: 'monospace', fontSize: '12px',
+                color: opt.endsWith('.<column>') ? '#999' : 'inherit',
+                borderBottom: i < options.length - 1 ? '1px solid #f0f0f0' : 'none',
+              }}
+              onMouseEnter={(e) => { if (!opt.endsWith('.<column>')) e.currentTarget.style.background = '#e9ecef'; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = 'white'; }}
+            >
+              {opt}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function DatasetColumnCombobox({ value, onChange, mode, targetMediatypes }) {
   const { processes, fetchedData, datasetObjects, currentProject, activeProcess } = useContext(ProcessContext);
+
+  // The ordered list of alternatives this field holds (first that resolves wins). Edits
+  // persist via normalizeOut so a single-alternative field stays the bare string it is today.
+  const list = asList(value);
+  const update = (next) => onChange(normalizeOut(next));
+  const setEntry = (i, v) => { const n = [...list]; n[i] = v; update(n); };
+  const appendEntry = (v) => update([...list, v]);
+  const removeEntry = (i) => update(list.filter((_, j) => j !== i));
+  const moveEntry = (i, d) => {
+    const j = i + d;
+    if (j < 0 || j >= list.length) return;
+    const n = [...list];
+    [n[i], n[j]] = [n[j], n[i]];
+    update(n);
+  };
+  // Flip one entry between its pinned-absolute and relative (current.*) forms.
+  const togglePin = (i) => {
+    const v = list[i];
+    const pinned = !String(v).startsWith('current');
+    const next = pinned ? toRelativePath(v, activeProcess, processes, mode)
+                        : toPinnedPath(v, activeProcess, processes, mode);
+    if (next != null) setEntry(i, next);
+  };
 
   // Resolve media types for datasets owned by *other* process versions (the
   // combobox only has their URLs). The current version's datasets carry their
@@ -38,42 +140,23 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
     const ds = datasetById.get(outputUrl.split('/').pop());
     return ds ? datasetMatchesMediatypes(ds, targetMediatypes) : true;
   };
-  const [inputValue, setInputValue] = useState(value || '');
-  const [options, setOptions] = useState([]);
-  const [open, setOpen] = useState(false);
   const [lazilyLoadedColumns, setLazilyLoadedColumns] = useState(new Map());
-  const wrapperRef = useRef(null);
 
   // Drop target (D1/D2) — only datasetPath fields render mode="dataset", so only
   // they accept a dropped dataset. A dataset reachable from the active version along
   // the input graph opens the pin toggle (default to the relative current.<in>…<out>
-  // path); an unreachable one writes the pinned <proc>.<ver>.<ds> path directly.
+  // path); an unreachable one appends the pinned <proc>.<ver>.<ds> path directly. The
+  // dropped path is *appended* as a new alternative rather than overwriting.
   const { matches } = useDatasetLookup();
   const [dropMenu, setDropMenu] = useState(null);
   const handleDrop = (item, offset) => {
     const pinnedPath = item.datasetPath;
     const relPath = relativeDatasetPathFromCurrent(
       activeProcess, processes, item.processId, item.processVersion, item.datasetPath.split('.')[2]);
-    if (relPath == null) { onChange(pinnedPath); setInputValue(pinnedPath); return; }
+    if (relPath == null) { appendEntry(pinnedPath); return; }
     setDropMenu({ x: offset?.x ?? 0, y: offset?.y ?? 0, pinnedPath, currentPath: relPath });
   };
   const dropRef = useDatasetDrop(handleDrop, item => mode === 'dataset' && matches(item, targetMediatypes));
-
-  // Sync external value changes
-  useEffect(() => {
-    setInputValue(value || '');
-  }, [value]);
-
-  // Close dropdown when clicking outside
-  useEffect(() => {
-    function handleClickOutside(e) {
-      if (wrapperRef.current && !wrapperRef.current.contains(e.target)) {
-        setOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
 
   // Anchor-relative, two-hop option generator (docs/plans/plotview-dataset-path-graph-walk.md).
   // The anchor = the longest committed prefix (up to the last '.') that resolveProcessPath
@@ -169,75 +252,81 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
       .catch(() => {});
   };
 
-  const handleInputChange = (e) => {
-    const val = e.target.value;
-    setInputValue(val);
-    setOptions(buildOptions(val));
-    setOpen(true);
-    triggerLazyLoad(val);
+  // A pin-toggle thumbtack for a committed entry: filled when pinned (absolute), rotated
+  // when relative (current.*), greyed/disabled when the transform does not apply (the value
+  // is unresolvable, or — for unpin — its version is unreachable from current).
+  const renderPin = (entry, i) => {
+    const pinned = !String(entry).startsWith('current');
+    const canToggle = (pinned ? toRelativePath(entry, activeProcess, processes, mode)
+                              : toPinnedPath(entry, activeProcess, processes, mode)) != null;
+    return (
+      <i
+        className="fas fa-thumbtack"
+        title={canToggle
+          ? (pinned ? 'Pinned to this process version (click to follow current)'
+                    : 'Following current process (click to pin)')
+          : (pinned ? 'Pinned: this version is not reachable from the current process'
+                    : 'Cannot pin: path does not resolve')}
+        style={{
+          cursor: canToggle ? 'pointer' : 'not-allowed',
+          opacity: pinned ? 1 : 0.4,
+          transform: pinned ? 'none' : 'rotate(45deg)',
+          color: canToggle ? undefined : '#adb5bd',
+          flexShrink: 0,
+          width: 14,
+          textAlign: 'center',
+        }}
+        onMouseDown={e => e.stopPropagation()}
+        onClick={canToggle ? (() => togglePin(i)) : undefined}
+      />
+    );
   };
 
-  const handleFocus = () => {
-    setOptions(buildOptions(inputValue));
-    setOpen(true);
-  };
-
-  const handleSelect = (opt) => {
-    if (opt.endsWith('.<column>')) return;
-    setInputValue(opt);
-    onChange(opt);
-    setOpen(false);
-  };
+  const arrowBtnStyle = (enabled) => ({
+    border: 'none', background: 'none', padding: 0, lineHeight: 1,
+    fontSize: '10px', cursor: enabled ? 'pointer' : 'default',
+    color: enabled ? '#495057' : '#ced4da',
+  });
+  const iconBtnStyle = { border: 'none', background: 'none', cursor: 'pointer', color: '#868e96', flexShrink: 0, fontSize: '13px', padding: '0 2px' };
 
   return (
     <div
-      ref={node => { wrapperRef.current = node; if (mode === 'dataset') dropRef(node); }}
-      style={{ position: 'relative' }}
+      ref={node => { if (mode === 'dataset') dropRef(node); }}
+      style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
     >
-      <input
-        type="text"
-        value={inputValue}
-        onChange={handleInputChange}
-        onFocus={handleFocus}
-        style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px', padding: '4px 6px', border: '1px solid #ced4da', borderRadius: '4px' }}
-      />
-      {open && options.length > 0 && (
-        <ul style={{
-          position: 'absolute',
-          top: '100%',
-          left: 0,
-          right: 0,
-          maxHeight: 220,
-          overflowY: 'auto',
-          background: 'white',
-          border: '1px solid #ced4da',
-          borderRadius: '0 0 4px 4px',
-          margin: 0,
-          padding: 0,
-          listStyle: 'none',
-          zIndex: 1050,
-          boxShadow: '0 2px 6px rgba(0,0,0,0.12)',
-        }}>
-          {options.map((opt, i) => (
-            <li
-              key={i}
-              onMouseDown={(e) => { e.preventDefault(); handleSelect(opt); }}
-              style={{
-                padding: '4px 8px',
-                cursor: opt.endsWith('.<column>') ? 'default' : 'pointer',
-                fontFamily: 'monospace',
-                fontSize: '12px',
-                color: opt.endsWith('.<column>') ? '#999' : 'inherit',
-                borderBottom: i < options.length - 1 ? '1px solid #f0f0f0' : 'none',
-              }}
-              onMouseEnter={(e) => { if (!opt.endsWith('.<column>')) e.currentTarget.style.background = '#e9ecef'; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = 'white'; }}
-            >
-              {opt}
-            </li>
-          ))}
-        </ul>
-      )}
+      {list.map((entry, i) => (
+        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
+            <button type="button" title="Move up" style={arrowBtnStyle(i > 0)}
+              onClick={() => moveEntry(i, -1)} disabled={i === 0}>▲</button>
+            <button type="button" title="Move down" style={arrowBtnStyle(i < list.length - 1)}
+              onClick={() => moveEntry(i, 1)} disabled={i === list.length - 1}>▼</button>
+          </div>
+          {renderPin(entry, i)}
+          <ComboRow
+            value={entry}
+            buildOptions={buildOptions}
+            triggerLazyLoad={triggerLazyLoad}
+            onCommit={(v) => setEntry(i, v)}
+          />
+          <button type="button" title="Remove" style={iconBtnStyle} onClick={() => removeEntry(i)}>✕</button>
+        </div>
+      ))}
+      {/* Trailing add row: committing a value appends a new alternative. Keyed by the
+          list length so it remounts (clears) after each append. */}
+      <div key={`add-${list.length}`} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <div style={{ width: 14, flexShrink: 0 }} />
+        <div style={{ width: 14, flexShrink: 0 }} />
+        <ComboRow
+          value=""
+          placeholder={list.length ? 'add alternative…' : undefined}
+          buildOptions={buildOptions}
+          triggerLazyLoad={triggerLazyLoad}
+          onCommit={appendEntry}
+          clearOnCommit
+        />
+        <div style={{ width: 17, flexShrink: 0 }} />
+      </div>
       {dropMenu && (
         <DatasetDropMenu
           x={dropMenu.x}
@@ -246,7 +335,7 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
           pinnable
           pinnedPath={dropMenu.pinnedPath}
           currentPath={dropMenu.currentPath}
-          onPick={(_, path) => { onChange(path); setInputValue(path); setDropMenu(null); }}
+          onPick={(_, path) => { appendEntry(path); setDropMenu(null); }}
           onClose={() => setDropMenu(null)}
         />
       )}

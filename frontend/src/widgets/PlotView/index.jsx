@@ -15,6 +15,7 @@ import { useDatasetDrop } from '../../dnd/datasetDnd';
 import { useSimulatedDrop } from '../../flexout/converterDrop';
 import DatasetDropMenu from '../../dnd/DatasetDropMenu';
 import { compatibleLayerTypes, buildLayer } from './datasetDrop.js';
+import { collapseConfigRefs, reexpandRefs } from './multiValuePaths.js';
 import './elements/index.js';
 
 // Register quantity kinds once at module load
@@ -105,6 +106,13 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
   // Map of key → { path, part, dsObj, rawData } (or { path, part, message } when there is no
   // part to show) for non-current process datasets; see pinnedDatasets.js.
   const [lazilyLoadedData, setLazilyLoadedData] = useState(new Map());
+  // Entry keys are derived from the path string (e.g. "current.in"), which is stable across a
+  // process switch even though a "current.*" path now resolves to a different dataset (or none).
+  // Track the active version so we can drop every entry when it changes: the stale data must be
+  // re-resolved for the new process, not re-shown. loadDataset hits the IndexedDB cache so the
+  // reload is cheap. (A currentPart change must NOT reset — followed-part entries are keyed and
+  // filtered per part.)
+  const activeKeyRef = useRef(null);
   const { addPlot, removePlot, publishReadout, saveAllPlots } = useContext(PlotGroupContext);
 
   // All project datasets (search results carry `.parts`): used to look up a dropped
@@ -159,6 +167,29 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
   const configPropRef = useRef(config);
   configPropRef.current = config;
 
+  // datasetId → its part names (from search metadata — no data load). Lets the
+  // alternatives fallback reject a datasetPath whose part tail does not exist.
+  const datasetParts = useMemo(() => {
+    const m = new Map();
+    for (const d of allDatasets || []) {
+      const pf = d?.parts;
+      if (!pf) continue;
+      const dict = (pf.files !== undefined && pf.parts !== undefined) ? pf.parts : pf;
+      m.set(d.id, Object.keys(dict || {}));
+    }
+    return (id) => m.get(id);
+  }, [allDatasets]);
+
+  // The gladly-facing config: every reference-field param that holds an array of
+  // alternatives collapsed to its first-resolving string (or omitted when none resolve),
+  // so gladly, pinned loading and the pick handlers all see a single resolvable string.
+  // The editor keeps binding the raw `config` (the array); only this copy is collapsed,
+  // and reexpandRefs restores the raw values before anything is persisted.
+  const resolvedConfig = useMemo(
+    () => collapseConfigRefs(config, activeProcess, processes, datasetParts),
+    [config, activeProcess, processes, datasetParts],
+  );
+
   // Force this plot's current gladly config (plus our own statusBar field) back into the
   // layout node. The update effect below only writes back when it re-runs; a gladly menu
   // change ('axisoptions'/'axislimit') does not change the React config prop, so its
@@ -169,7 +200,9 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
     const plot = plotRef.current;
     if (!plot || !parentUpdateRef.current || !id) return;
     // getConfig() carries the injected current sounding; strip it so it is never persisted.
-    const fullConfig = stripSoundingParam({ ...plot.getConfig() }, plot.currentData);
+    // gladly only ever saw collapsed single-string reference params; reexpand them from the
+    // raw config so the multi-value alternatives are not flattened on write-back.
+    const fullConfig = reexpandRefs(stripSoundingParam({ ...plot.getConfig() }, plot.currentData), config);
     const sb = statusBarOverride !== undefined ? statusBarOverride : config.statusBar;
     if (sb !== undefined) fullConfig.statusBar = sb;
     const fullConfigJson = JSON.stringify(fullConfig);
@@ -277,21 +310,36 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
   // Scan layer parameters for non-current dataset paths and lazily load their data: the part
   // each path names, or the part with the selected part's name (see pinnedDatasets.js).
   useEffect(() => {
-    if (!config?.layers || !processes?.length) return;
-    loadPinnedData(config.layers, processes, activeProcess, currentProject, currentPart, lazilyLoadedData,
-      (key, entry) => setLazilyLoadedData(prev => new Map(prev).set(key, entry)));
-  }, [config, processes, activeProcess, currentProject, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!resolvedConfig?.layers || !processes?.length) return;
+    // On an active-version switch, drop the previous process's entries and reload from scratch:
+    // their keys would otherwise mask paths that now resolve differently (or no longer resolve).
+    const activeKey = activeProcess ? `${activeProcess.processId}:${activeProcess.version}` : '';
+    let loaded = lazilyLoadedData;
+    if (activeKey !== activeKeyRef.current) {
+      activeKeyRef.current = activeKey;
+      loaded = new Map();
+      setLazilyLoadedData(loaded);
+    }
+    loadPinnedData(resolvedConfig.layers, processes, activeProcess, currentProject, currentPart, loaded,
+      (key, entry) => {
+        // Drop a late result from a process we have since switched away from, so an in-flight
+        // load started for the old process can't re-add stale data after the reset above.
+        if (activeKeyRef.current !== activeKey) return;
+        setLazilyLoadedData(prev => new Map(prev).set(key, entry));
+      });
+  }, [resolvedConfig, processes, activeProcess, currentProject, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // An editing layer on a save point shows, and edits, the edit saved on it: load it into
-  // the editor under the layer's own dataset path, the key its overlay reads.
+  // the editor under the layer's own dataset path, the key its overlay reads. Reads the
+  // collapsed config so params.dataset is the single resolved string.
   useEffect(() => {
-    for (const spec of config?.layers ?? []) {
+    for (const spec of resolvedConfig?.layers ?? []) {
       const [type, params] = Object.entries(spec ?? {}).find(([, v]) => v != null) ?? [];
       if (IN_USE_LAYER_TYPES.includes(type) && params?.inUseMode && params.dataset) {
         ensureSavePointEditLoaded(params.dataset);
       }
     }
-  }, [config, ensureSavePointEditLoaded]);
+  }, [resolvedConfig, ensureSavePointEditLoaded]);
 
   // Create / destroy the Plot instance and register gladly event handlers.
   useEffect(() => {
@@ -511,10 +559,12 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
 
     // rjsf's anyOf merging can leave multiple layer-type keys in one layer spec;
     // gladly iterates all keys so we keep only the first non-null one per spec.
+    // Start from resolvedConfig so multi-value reference params are already collapsed
+    // to a single resolvable string (gladly never sees the alternatives array).
     const sanitizedConfig = {
-      ...config,
-      interactions: { ...config.interactions, lasso: true },
-      layers: (config.layers || []).map(spec => {
+      ...resolvedConfig,
+      interactions: { ...resolvedConfig.interactions, lasso: true },
+      layers: (resolvedConfig.layers || []).map(spec => {
         if (!spec || typeof spec !== 'object') return spec;
         const validEntries = Object.entries(spec).filter(([, v]) => v != null);
         let cleanSpec = validEntries.length <= 1 ? spec : Object.fromEntries([validEntries[0]]);
@@ -579,8 +629,10 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       // axes, colorscales, etc. are visible in the config editor.
       // statusBar is our own layoutConfig field, not part of gladly's config; preserve
       // it across the getConfig() round-trip so toggling it isn't dropped on next update.
-      // Strip the injected current sounding so the selection is never persisted.
-      const fullConfig = stripSoundingParam({ ...plot.getConfig() }, plot.currentData);
+      // Strip the injected current sounding so the selection is never persisted. reexpand
+      // the reference-field params from the raw config so the multi-value alternatives are
+      // not flattened to the collapsed single string on write-back.
+      const fullConfig = reexpandRefs(stripSoundingParam({ ...plot.getConfig() }, plot.currentData), config);
       if (sanitizedConfig.statusBar !== undefined) fullConfig.statusBar = sanitizedConfig.statusBar;
       const fullConfigJson = JSON.stringify(fullConfig);
       if (fullConfigJson !== lastSavedRef.current && parentUpdateRef.current && id) {
@@ -589,7 +641,7 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       }
     });
     return () => { cancelled = true; };
-  }, [config, fetchedData, datasetCollection, datasetsLoading, dataLoading, lazilyLoadedData, inMemoryDiffs, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [resolvedConfig, fetchedData, datasetCollection, datasetsLoading, dataLoading, lazilyLoadedData, inMemoryDiffs, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fast path: a current-sounding change is a config-only uniform update (no data), which gladly
   // classifies as 'uniforms' and applies in place via LayerHandle.set — no _initialize(), no
@@ -709,6 +761,35 @@ function addConstDefaults(schema) {
   return result;
 }
 
+// A reference field (datasetPath / processVersion / expression) may hold either a single
+// path string or an ordered array of alternative path strings (see multiValuePaths.js) —
+// so the field genuinely is string-or-array, and the schema should say so or AJV rejects
+// the array ("must be string"). We relax each such field to accept both:
+//   - a plain type:'string' leaf → a multi-type ['string','array'] with items:string.
+//     getSchemaType()[0] is still 'string', so rjsf keeps routing it to StringField (our
+//     combobox) with no anyOf/MultiSchemaField machinery that would rewrite the value.
+//   - an already-anyOf field (expression) → gains an extra {array of strings} branch.
+// Walks the whole schema (incl. $defs) so inline properties and $ref'd expression defs
+// are both covered.
+const ARRAYABLE_REF_FORMATS = new Set(['datasetPath', 'processVersion', 'expression']);
+function allowReferenceArrays(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map(allowReferenceArrays);
+  if (ARRAYABLE_REF_FORMATS.has(schema['x-format'])) {
+    const arrayBranch = { type: 'array', items: { type: 'string' } };
+    if (Array.isArray(schema.anyOf)) {
+      if (schema.anyOf.some(b => b && b.type === 'array')) return schema; // already relaxed
+      return { ...schema, anyOf: schema.anyOf.map(allowReferenceArrays).concat([arrayBranch]) };
+    }
+    const types = Array.isArray(schema.type) ? schema.type : (schema.type ? [schema.type] : ['string']);
+    if (types.includes('array')) return schema; // already relaxed
+    return { ...schema, type: [...types, 'array'], items: schema.items || { type: 'string' } };
+  }
+  const result = {};
+  for (const [k, v] of Object.entries(schema)) result[k] = allowReferenceArrays(v);
+  return result;
+}
+
 PlotView.get_schema = (data_context = {}) => {
   // Pass null data so gladly emits x-format:'expression' schemas (no column enums);
   // combobox widgets populate options from ProcessContext at runtime.
@@ -717,7 +798,8 @@ PlotView.get_schema = (data_context = {}) => {
   console.log('[PlotView.get_schema] $defs.expression:', JSON.stringify(rawGladlySchema?.$defs?.expression));
   console.log('[PlotView.get_schema] layers.items sample:', JSON.stringify(rawGladlySchema?.properties?.layers?.items)?.slice(0, 500));
   // Drop x-format:'currentSounding' properties so the runtime-only selection field never renders.
-  const gladlySchema = stripSoundingSchema(addConstDefaults(dropEmptyEnums(rawGladlySchema)));
+  // allowReferenceArrays lets reference fields legitimately hold an array of alternative paths.
+  const gladlySchema = allowReferenceArrays(stripSoundingSchema(addConstDefaults(dropEmptyEnums(rawGladlySchema))));
 
   // Patch the layers items schema in place.
   if (gladlySchema?.properties?.layers?.items) {
