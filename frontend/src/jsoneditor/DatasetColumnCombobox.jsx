@@ -2,6 +2,7 @@ import React, { useState, useContext, useRef, useEffect, useMemo } from 'react';
 import { ProcessContext } from '../ProcessContext';
 import { loadDataset } from '../datamodel/dataset';
 import { encodeSeg } from '../datamodel/datasetPath';
+import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent, versionChildren } from '../datamodel/processRef';
 import { useSearchDatasets } from '../datamodel/useQueries';
 import { datasetMatchesMediatypes } from './mediatypeMatch';
 import { useDatasetDrop } from '../dnd/datasetDnd';
@@ -44,18 +45,17 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
   const wrapperRef = useRef(null);
 
   // Drop target (D1/D2) — only datasetPath fields render mode="dataset", so only
-  // they accept a dropped dataset. Dropping the active process's active version
-  // opens the pin toggle (default current.<ds>); any other output writes the
-  // pinned <proc>.<ver>.<ds> path directly.
+  // they accept a dropped dataset. A dataset reachable from the active version along
+  // the input graph opens the pin toggle (default to the relative current.<in>…<out>
+  // path); an unreachable one writes the pinned <proc>.<ver>.<ds> path directly.
   const { matches } = useDatasetLookup();
   const [dropMenu, setDropMenu] = useState(null);
   const handleDrop = (item, offset) => {
-    const isCurrent = item.processId === activeProcess?.processId
-      && String(item.processVersion) === String(activeProcess?.version);
     const pinnedPath = item.datasetPath;
-    const currentPath = 'current.' + item.datasetPath.split('.')[2];
-    if (!isCurrent) { onChange(pinnedPath); setInputValue(pinnedPath); return; }
-    setDropMenu({ x: offset?.x ?? 0, y: offset?.y ?? 0, pinnedPath, currentPath });
+    const relPath = relativeDatasetPathFromCurrent(
+      activeProcess, processes, item.processId, item.processVersion, item.datasetPath.split('.')[2]);
+    if (relPath == null) { onChange(pinnedPath); setInputValue(pinnedPath); return; }
+    setDropMenu({ x: offset?.x ?? 0, y: offset?.y ?? 0, pinnedPath, currentPath: relPath });
   };
   const dropRef = useDatasetDrop(handleDrop, item => mode === 'dataset' && matches(item, targetMediatypes));
 
@@ -75,94 +75,98 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Anchor-relative, two-hop option generator (docs/plans/plotview-dataset-path-graph-walk.md).
+  // The anchor = the longest committed prefix (up to the last '.') that resolveProcessPath
+  // resolves to a version; the fragment after it filters the final segment. With a resolved
+  // anchor we expand its hop-1 children (outputs + inputs) and, under each descendable input,
+  // hop-2. With no resolved prefix we list the base process paths and each base's hop-1 — which
+  // subsumes the old flat list (current.<ds>, <proc>.<ver>.<ds>) while adding input terminals.
   const buildOptions = (filter = '') => {
     const lower = filter.toLowerCase();
     const opts = [];
+    const seen = new Set();
+    const add = (path) => {
+      if (seen.has(path) || (filter && !path.toLowerCase().includes(lower))) return;
+      seen.add(path);
+      opts.push(path);
+    };
 
-    if (mode === 'process') {
-      if (!filter || 'current'.includes(lower)) opts.push('current');
-      for (const proc of (processes || [])) {
-        for (const ver of (proc.versions || [])) {
-          const path = `${encodeSeg(proc.name)}.${ver.version}`;
-          if (!filter || path.toLowerCase().includes(lower)) opts.push(path);
+    // A terminal dataset path → its column options (column mode only): real columns for the
+    // active version's own output (already in fetchedData), lazily-loaded columns if fetched,
+    // else a greyed stub until a lazy load fills it in.
+    const emitColumns = (dsPath, realName, isActiveOutput) => {
+      if (isActiveOutput && fetchedData?.[realName]) {
+        for (const col of (fetchedData[realName].columns?.() || [])) add(`${dsPath}.${col}`);
+      } else if (lazilyLoadedColumns.has(dsPath)) {
+        for (const col of lazilyLoadedColumns.get(dsPath)) add(`${dsPath}.${col}`);
+      } else {
+        add(`${dsPath}.<column>`);
+      }
+    };
+
+    // Emit a version's hop children under `anchorPath`; return its descendable input children
+    // (resolvable, done producers) so the caller can expand hop-2.
+    const emitChildren = (anchorPath, versionObj, isActiveVersion) => {
+      const { outputs, inputs } = versionChildren(versionObj, processes);
+      if (mode !== 'process') {
+        // Outputs are terminal datasets (an output is never a process path).
+        for (const { seg, realName, url } of outputs) {
+          const u = isActiveVersion ? undefined : url;
+          if (mode === 'dataset') { if (datasetPathAllowed(realName, u)) add(`${anchorPath}.${seg}`); }
+          else emitColumns(`${anchorPath}.${seg}`, realName, isActiveVersion);
         }
       }
-    } else if (mode === 'dataset') {
-      for (const dsName of Object.keys(fetchedData || {})) {
-        if (!datasetPathAllowed(dsName, undefined)) continue;
-        const path = `current.${encodeSeg(dsName)}`;
-        if (!filter || path.toLowerCase().includes(lower)) opts.push(path);
+      // Inputs: a terminal input dataset (dataset/column) and a descendable process-path step.
+      for (const { seg, producer, sourceDatasetName, url } of inputs) {
+        if (!producer) continue;  // only a done producer is resolvable / plottable
+        const path = `${anchorPath}.${seg}`;
+        if (mode === 'process') add(path);
+        else if (mode === 'dataset') { if (datasetPathAllowed(sourceDatasetName, url)) add(path); }
+        else emitColumns(path, sourceDatasetName, false);
       }
-      for (const proc of (processes || [])) {
-        for (const ver of (proc.versions || [])) {
-          if (ver.outputs) {
-            for (const dsName of Object.keys(ver.outputs)) {
-              if (!datasetPathAllowed(dsName, ver.outputs[dsName])) continue;
-              const path = `${encodeSeg(proc.name)}.${ver.version}.${encodeSeg(dsName)}`;
-              if (!filter || path.toLowerCase().includes(lower)) opts.push(path);
-            }
-          }
-        }
-      }
+      return inputs.filter(i => i.producer);
+    };
+
+    const activeRef = resolveProcessPath('current', activeProcess, processes);
+    const isActive = (vo) => !!activeRef && vo === activeRef.versionObj;
+
+    const lastDot = filter.lastIndexOf('.');
+    const prefix = lastDot >= 0 ? filter.slice(0, lastDot) : '';
+    const anchor = prefix ? resolveProcessPath(prefix, activeProcess, processes) : null;
+
+    if (anchor) {
+      const descend = emitChildren(prefix, anchor.versionObj, isActive(anchor.versionObj));
+      for (const { seg, producer } of descend) emitChildren(`${prefix}.${seg}`, producer.versionObj, false);
     } else {
-      // column mode
-      for (const [dsName, dsObj] of Object.entries(fetchedData || {})) {
-        const cols = dsObj?.columns?.() || [];
-        for (const col of cols) {
-          const path = `current.${encodeSeg(dsName)}.${col}`;
-          if (!filter || path.toLowerCase().includes(lower)) opts.push(path);
-        }
-      }
-      for (const [dsPath, cols] of lazilyLoadedColumns) {
-        for (const col of cols) {
-          const path = `${dsPath}.${col}`;
-          if (!filter || path.toLowerCase().includes(lower)) opts.push(path);
-        }
-      }
-      // other processes — show dataset paths as stubs if columns not yet loaded
+      const bases = [];
+      if (activeRef) bases.push({ path: 'current', versionObj: activeRef.versionObj });
       for (const proc of (processes || [])) {
-        for (const ver of (proc.versions || [])) {
-          if (ver.outputs) {
-            for (const dsName of Object.keys(ver.outputs)) {
-              const dsPath = `${encodeSeg(proc.name)}.${ver.version}.${encodeSeg(dsName)}`;
-              if (!lazilyLoadedColumns.has(dsPath)) {
-                if (!filter || dsPath.toLowerCase().includes(lower)) {
-                  opts.push(`${dsPath}.<column>`);
-                }
-              }
-            }
-          }
-        }
+        for (const ver of (proc.versions || [])) bases.push({ path: `${encodeSeg(proc.name)}.${ver.version}`, versionObj: ver });
+      }
+      for (const base of bases) {
+        if (mode === 'process') add(base.path);
+        emitChildren(base.path, base.versionObj, base.path === 'current');
       }
     }
 
     return opts;
   };
 
+  // In column mode, fetch the columns of the dataset the typed value's prefix names (via the
+  // variable-length resolver), unless it is the active version's own output (columns already in
+  // fetchedData) or already loaded. Keyed by the dataset-path prefix string, which emitColumns reads.
   const triggerLazyLoad = (val) => {
     if (mode !== 'column') return;
-    const parts = val.split('.');
-    if (parts.length >= 3 && parts[0] !== 'current') {
-      const dsPath = parts.slice(0, 3).join('.');
-      if (lazilyLoadedColumns.has(dsPath)) return;
-
-      // parts hold encoded segments — match back to real objects in encoded space.
-      const [procNameSeg, verStr, dsNameSeg] = parts;
-      const proc = (processes || []).find(p => encodeSeg(p.name) === procNameSeg);
-      const ver = (proc?.versions || []).find(v => String(v.version) === verStr);
-      const dsKey = Object.keys(ver?.outputs || {}).find(k => encodeSeg(k) === dsNameSeg);
-      const dsUrl = dsKey != null ? ver.outputs[dsKey] : undefined;
-      if (!dsUrl) return;
-
-      const dsId = dsUrl.split('/').pop();
-      loadDataset(dsId, currentProject)
-        .then(dsObj => dsObj.fetchData('all').then(() => dsObj))
-        .then(dsObj => {
-          const cols = dsObj.columns?.() || [];
-          setLazilyLoadedColumns(prev => new Map(prev).set(dsPath, cols));
-        })
-        .catch(() => {});
-    }
+    const r = resolveDatasetPath(val, activeProcess, processes);
+    if (!r?.datasetId) return;
+    const dsPath = val.split('.').slice(0, r.consumed).join('.');
+    const activeRef = resolveProcessPath('current', activeProcess, processes);
+    if (dsPath.startsWith('current.') && r.consumed === 2 && activeRef && r.versionObj === activeRef.versionObj) return;
+    if (lazilyLoadedColumns.has(dsPath)) return;
+    loadDataset(r.datasetId, currentProject)
+      .then(dsObj => dsObj.fetchData('all').then(() => dsObj))
+      .then(dsObj => setLazilyLoadedColumns(prev => new Map(prev).set(dsPath, dsObj.columns?.() || [])))
+      .catch(() => {});
   };
 
   const handleInputChange = (e) => {

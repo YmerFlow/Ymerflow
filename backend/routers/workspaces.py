@@ -618,6 +618,132 @@ def _stats_relevant(ds_path: str, prefix_lower: str) -> bool:
     return prefix_lower in dl or dl in prefix_lower
 
 
+# ── Process-graph walk (mirrors frontend/src/datamodel/processRef.js) ─────────────
+# References may walk the process dependency graph: a process path (base + input-descend
+# steps) followed by a terminal dataset. These helpers resolve an encoded segment list
+# against the loaded processes exactly as the frontend resolver does, so the completion
+# tools offer the same two-hop walk continuations the live combobox builds client-side.
+# See docs/plans/plotview-dataset-path-graph-walk.md.
+
+def _is_done(pv) -> bool:
+    return getattr(pv.state, "value", pv.state) == "done"
+
+
+def _pv_map(processes: List[Process]) -> Dict[tuple, ProcessVersion]:
+    """(process_id, version) → ProcessVersion for the whole project."""
+    return {(p.id, v.version): v for p in processes for v in p.versions}
+
+
+def _pv_inputs(pv: ProcessVersion):
+    """[(encoded target_param_name, dependency)] — deduped first-wins, as the Flow view
+    dedupes a node's input handles."""
+    seen = {}
+    for dep in (pv.dependencies or []):
+        seg = _encode_seg(dep["target_param_name"])
+        if seg not in seen:
+            seen[seg] = dep
+    return list(seen.items())
+
+
+def _pv_dataset_by_name(pv: ProcessVersion) -> Dict[str, object]:
+    return {ds.dataset_name: ds for ds in pv.datasets}
+
+
+def _producer(pv_map, dep):
+    """The done producing version a dependency points at, or None (missing / not done)."""
+    pv = pv_map.get((dep["source_process_id"], dep["source_process_version"]))
+    return pv if pv is not None and _is_done(pv) else None
+
+
+def _resolve_base(segments, processes, pv_map, example_pv):
+    """Consume the base: "current" (→ example_pv, 1 segment) or "<proc>.<ver>" (2). Returns
+    (ProcessVersion, next_index) or None."""
+    if segments[0] == "current":
+        return (example_pv, 1) if example_pv is not None else None
+    if len(segments) < 2:
+        return None
+    proc = next((p for p in processes if _encode_seg(p.name) == segments[0]), None)
+    if proc is None:
+        return None
+    try:
+        ver = int(segments[1])
+    except (ValueError, TypeError):
+        return None
+    pv = pv_map.get((proc.id, ver))
+    return (pv, 2) if pv is not None else None
+
+
+def _resolve_process_path(segments, processes, pv_map, example_pv):
+    """Resolve a process path (base + input-descend steps, done-only) to its version, or None.
+    An output segment or a dangling non-input segment makes the value not a process path."""
+    base = _resolve_base(segments, processes, pv_map, example_pv)
+    if base is None:
+        return None
+    pv, i = base
+    while i < len(segments):
+        seg = segments[i]
+        if any(_encode_seg(ds.dataset_name) == seg for ds in pv.datasets):
+            return None  # output namespace wins; an output can't be descended through
+        dep = dict(_pv_inputs(pv)).get(seg)
+        if dep is None:
+            return None
+        prod = _producer(pv_map, dep)
+        if prod is None:
+            return None
+        pv = prod
+        i += 1
+    return pv
+
+
+def _anchor_prefix(prefix: str):
+    """The committed prefix (everything up to the last '.'), or '' when none is typed."""
+    return prefix.rsplit(".", 1)[0] if "." in prefix else ""
+
+
+def _walk_process_paths(anchor, pv, pv_map):
+    """Two-hop input continuations from `pv`, rendered under `anchor`: anchor.<in> and
+    anchor.<in>.<in2> for each descendable (done) input."""
+    out = []
+    for seg, dep in _pv_inputs(pv):
+        prod = _producer(pv_map, dep)
+        if prod is None:
+            continue
+        p1 = f"{anchor}.{seg}"
+        out.append(p1)
+        for seg2, dep2 in _pv_inputs(prod):
+            if _producer(pv_map, dep2) is not None:
+                out.append(f"{p1}.{seg2}")
+    return out
+
+
+def _walk_dataset_terminals(anchor, pv, pv_map):
+    """Two-hop terminal datasets reachable from `pv` as (path, dataset): its outputs and inputs
+    (hop 1), and, under each descendable input, that producer's outputs and inputs (hop 2).
+    `dataset` is the backing Dataset (for column reads), or None when the upstream row is gone."""
+    out = []
+    for ds in pv.datasets:
+        out.append((f"{anchor}.{_encode_seg(ds.dataset_name)}", ds))
+    for seg, dep in _pv_inputs(pv):
+        prod = _producer(pv_map, dep)
+        if prod is None:
+            continue
+        in_path = f"{anchor}.{seg}"
+        out.append((in_path, _pv_dataset_by_name(prod).get(dep["source_dataset_name"])))
+        for ds2 in prod.datasets:
+            out.append((f"{in_path}.{_encode_seg(ds2.dataset_name)}", ds2))
+        for seg2, dep2 in _pv_inputs(prod):
+            prod2 = _producer(pv_map, dep2)
+            if prod2 is not None:
+                out.append((f"{in_path}.{seg2}", _pv_dataset_by_name(prod2).get(dep2["source_dataset_name"])))
+    return out
+
+
+def _example_pv_or_none(processes, example_process_id, version):
+    """The concrete version standing in for `current` in a walk, or None when no example is given
+    (then only explicit <proc>.<ver> bases are walkable)."""
+    return _resolve_example_version(processes, example_process_id, version) if example_process_id is not None else None
+
+
 _EXAMPLE_PROCESS_DESC = (
     "Optional process id whose outputs stand in for the `current` placeholder — pass one to "
     "make `current.*` mean 'if the viewer selects a process shaped like this one'. When "
@@ -637,13 +763,15 @@ async def complete_process_version_path(
 ) -> List[str]:
     """Enumerate valid values for a workspace-layout field marked `x-format: processVersion`.
 
-    Returns the bare `current` placeholder plus every `<processName>.<version>` in the
-    project. `example_process_id`/`version` are accepted for signature parity with the other
-    completion tools but don't affect the output here — `processVersion` fields only ever take
-    the bare `current` token or a fully-qualified `<proc>.<ver>`.
+    Returns the bare `current` placeholder and every `<processName>.<version>` in the project,
+    plus — when the committed prefix resolves to a version — the two-hop input continuations that
+    walk the process graph (`<prefix>.<input>` and `<prefix>.<input>.<input2>`), where an input
+    is the dataset fed into that version. Walking from `current` needs `example_process_id`
+    (+ `version`) as the concrete anchor; without it only explicit `<proc>.<ver>` bases are walked.
     """
     prefix_lower = prefix.lower()
     processes = await _load_project_processes(project.id, db)
+    example_pv = _example_pv_or_none(processes, example_process_id, version)
 
     # Free the pooled connection before serialize+send (see docs/plans/done/db-pool-commit-before-k8s-io.md).
     await db.commit()
@@ -655,6 +783,16 @@ async def complete_process_version_path(
         for ver in _sorted_versions(process):
             path = f"{_encode_seg(process.name)}.{ver.version}"
             if _matches(path, prefix_lower):
+                out.append(path)
+
+    pv_map = _pv_map(processes)
+    anchor = _anchor_prefix(prefix)
+    anchor_pv = _resolve_process_path(anchor.split("."), processes, pv_map, example_pv) if anchor else None
+    if anchor_pv is not None:
+        seen = set(out)
+        for path in _walk_process_paths(anchor, anchor_pv, pv_map):
+            if path not in seen and _matches(path, prefix_lower):
+                seen.add(path)
                 out.append(path)
     return out
 
@@ -673,9 +811,15 @@ async def complete_dataset_path(
     `<processName>.<version>.<datasetName>`. The `current.*` set comes from
     `example_process_id`'s outputs when given, else the union of distinct dataset names across
     the project (see `example_process_id`). Fully-qualified entries never depend on it.
+
+    When the committed prefix resolves to a version, also offers that version's two-hop graph
+    walk: its outputs and inputs (`<prefix>.<output>`, `<prefix>.<input>`) and, under each
+    descendable input, the producer's outputs and inputs. An input terminal resolves to the
+    upstream source dataset it was fed from.
     """
     prefix_lower = prefix.lower()
     processes = await _load_project_processes(project.id, db)
+    example_pv = _example_pv_or_none(processes, example_process_id, version)
 
     # Free the pooled connection before serialize+send (see docs/plans/done/db-pool-commit-before-k8s-io.md).
     await db.commit()
@@ -691,6 +835,16 @@ async def complete_dataset_path(
                 path = f"{_encode_seg(process.name)}.{ver.version}.{_encode_seg(ds.dataset_name)}"
                 if _matches(path, prefix_lower):
                     out.append(path)
+
+    pv_map = _pv_map(processes)
+    anchor = _anchor_prefix(prefix)
+    anchor_pv = _resolve_process_path(anchor.split("."), processes, pv_map, example_pv) if anchor else None
+    if anchor_pv is not None:
+        seen = set(out)
+        for path, _ds in _walk_dataset_terminals(anchor, anchor_pv, pv_map):
+            if path not in seen and _matches(path, prefix_lower):
+                seen.add(path)
+                out.append(path)
     return out
 
 
@@ -707,11 +861,14 @@ async def complete_column_path(
     Returns `current.<datasetName>.<column>` and `<processName>.<version>.<datasetName>.<column>`
     entries. Column names come from each dataset's stats sidecar (XYZ flightlines + layer_data,
     MAG columns, grid variables). The `current.*` set follows `example_process_id` as in
-    `complete_dataset_path`. Sidecars are read lazily — only for datasets whose path is
+    `complete_dataset_path`. When the committed prefix resolves to a version, columns are also
+    offered for the two-hop graph-walk dataset paths (outputs/inputs, and the producer's beneath
+    each descendable input). Sidecars are read lazily — only for datasets whose path is
     compatible with `prefix` — so a narrow prefix stays cheap.
     """
     prefix_lower = prefix.lower()
     processes = await _load_project_processes(project.id, db)
+    example_pv = _example_pv_or_none(processes, example_process_id, version)
     storage_options = await get_fsspec_storage_options(db, project.id)
 
     # End the read transaction before the per-dataset stats-sidecar reads below (a loop of blocking
@@ -721,26 +878,32 @@ async def complete_column_path(
     await db.commit()
 
     out: List[str] = []
+    seen = set()
 
-    for ds_name, ds in _current_datasets(processes, example_process_id, version):
-        ds_path = f"current.{_encode_seg(ds_name)}"
-        if not _stats_relevant(ds_path, prefix_lower):
-            continue
+    async def _emit_columns(ds_path, ds):
+        """Append `<ds_path>.<col>` for each column of `ds` (lazily, guarded by _stats_relevant)."""
+        if ds is None or not _stats_relevant(ds_path, prefix_lower):
+            return
         for col in await _dataset_columns(ds, storage_options):
             path = f"{ds_path}.{col}"
-            if _matches(path, prefix_lower):
+            if path not in seen and _matches(path, prefix_lower):
+                seen.add(path)
                 out.append(path)
+
+    for ds_name, ds in _current_datasets(processes, example_process_id, version):
+        await _emit_columns(f"current.{_encode_seg(ds_name)}", ds)
 
     for process in processes:
         for ver in _sorted_versions(process):
             for ds in ver.datasets:
-                ds_path = f"{_encode_seg(process.name)}.{ver.version}.{_encode_seg(ds.dataset_name)}"
-                if not _stats_relevant(ds_path, prefix_lower):
-                    continue
-                for col in await _dataset_columns(ds, storage_options):
-                    path = f"{ds_path}.{col}"
-                    if _matches(path, prefix_lower):
-                        out.append(path)
+                await _emit_columns(f"{_encode_seg(process.name)}.{ver.version}.{_encode_seg(ds.dataset_name)}", ds)
+
+    pv_map = _pv_map(processes)
+    anchor = _anchor_prefix(prefix)
+    anchor_pv = _resolve_process_path(anchor.split("."), processes, pv_map, example_pv) if anchor else None
+    if anchor_pv is not None:
+        for ds_path, ds in _walk_dataset_terminals(anchor, anchor_pv, pv_map):
+            await _emit_columns(ds_path, ds)
     return out
 
 

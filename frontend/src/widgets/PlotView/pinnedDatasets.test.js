@@ -35,7 +35,7 @@ const FOLLOWING = [
 
 // One run of PlotView's lazy-load effect for the selected part.
 function load(layers, selectedPart, loaded = new Map()) {
-  return loadPinnedData(layers, PROCESSES, 'p', selectedPart, loaded, (key, entry) => loaded.set(key, entry))
+  return loadPinnedData(layers, PROCESSES, null, 'p', selectedPart, loaded, (key, entry) => loaded.set(key, entry))
     .then(() => loaded);
 }
 const shown = (loaded, selectedPart) =>

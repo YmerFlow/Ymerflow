@@ -165,6 +165,8 @@ const handleSubmit = ({ formData }) => {
 
 Renders `DatasetPathField`, which wraps the shared `DatasetColumnCombobox` in `mode="dataset"`. It offers an autocomplete list of process-scoped dataset paths (e.g. `current.mydataset` for datasets already loaded into the widget, or `Process Name.version.dataset-name` for any process output in the project) without drilling into individual columns. Used where a value should reference a whole dataset rather than a specific column.
 
+Paths can also **walk the process dependency graph** (docs/plans/plotview-dataset-path-graph-walk.md): after a base (`current` or `<proc>.<ver>`), each further segment that names an *input* of the resolved version steps to the version that produced that input. So `current.<input>` is the dataset fed into the current version as `<input>` (its upstream source dataset), and `current.<input>.<output>` is an output of that upstream version — any number of input hops, then a terminal dataset, optionally followed by a `[part][.col…]` tail. The combobox surfaces these two hops deep, anchored on whatever prefix you have typed so far; the resolver (`datamodel/processRef.js` `resolveDatasetPath`) and the MCP completion tools walk the same graph.
+
 ### `x-format: 'upload'`
 
 ```javascript

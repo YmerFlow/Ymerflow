@@ -7,19 +7,23 @@ import ReactDOM from 'react-dom';
 // one candidate layer type, or exactly one when the pin is adjustable; the user picks
 // which layer type to add and, for a current-process dataset, whether to pin it.
 //
-// The thumbtack header toggles between the pinned path (`<proc>.<ver>.<ds>`) and the
-// unpinned `current.<ds>` path. When `pinnable` is false (dataset belongs to another
-// process/version) the pin is forced on and greyed out. onPick(item, path) receives the
-// chosen path.
+// The thumbtack header toggles between the pinned absolute path (`<proc>.<ver>.<ds>`) and the
+// unpinned relative `current.<in>…<out>` path (`currentPath`). When `pinnable` is false (the
+// dataset is unreachable from the active version along the input graph) the pin is forced on and
+// greyed out. onPick(item, path) receives the chosen path.
+//
+// `pinnable` is "the toggle is enabled"; `startPinned` is the initial thumbtack state. They are
+// separate: a reachable dataset is pinnable but starts unpinned (relative), while an unreachable
+// one is neither pinnable nor relative (locked pinned).
 //
 // `showPin` (default true) draws the thumbtack strip; the ProcessEditor's process-type
 // menu passes false (there is no path to choose). `highlightName` bolds/outlines the item
 // whose `name` equals it (the editor highlights its current process type when it is a
 // candidate).
-export default function DatasetDropMenu({ x, y, items, pinnable, pinnedPath, currentPath, onPick, onClose, showPin = true, highlightName }) {
+export default function DatasetDropMenu({ x, y, items, pinnable, startPinned, pinnedPath, currentPath, onPick, onClose, showPin = true, highlightName }) {
   const dropdownRef = useRef(null);
-  // A current-process dataset starts unpinned (follows current); another process is always pinned.
-  const [pinned, setPinned] = useState(!pinnable);
+  // Reachable datasets start unpinned (relative current.<…> path); unreachable ones are locked pinned.
+  const [pinned, setPinned] = useState(startPinned ?? !pinnable);
 
   useEffect(() => {
     const handler = (e) => {

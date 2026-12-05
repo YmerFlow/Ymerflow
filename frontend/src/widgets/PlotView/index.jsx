@@ -8,6 +8,7 @@ import { getKeys, resolveDataPath } from './colorUtils.js';
 import { nearestSoundingByXdist, soundingParamName } from './soundingMatch.js';
 import { cellEditEntries, segmentEditEntries } from './inUseEdits.js';
 import { addPinnedData, loadPinnedData, pinnedEntries } from './pinnedDatasets.js';
+import { relativeDatasetPathFromCurrent } from '../../datamodel/processRef';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useSearchDatasets } from '../../datamodel/useQueries';
 import { useDatasetDrop } from '../../dnd/datasetDnd';
@@ -215,16 +216,19 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       return;
     }
 
-    // "Current" = the active process's active version — exactly what current.<ds> resolves
-    // to; only then is the pin toggleable (and unpinned by default). datasetPath is the
-    // pinned <proc>.<ver>.<ds>; its already-encoded 3rd segment is the dataset name.
-    const isCurrent =
-      item.processId === activeProcess?.processId &&
-      String(item.processVersion) === String(activeProcess?.version);
-    const pinnedPath  = item.datasetPath;
-    const currentPath = 'current.' + item.datasetPath.split('.')[2];
+    // A dataset reachable from the active version along the input graph can be addressed by a
+    // relative "current.<in>…<out>" path (the active version's own output being the zero-hop
+    // current.<ds>); only then is the pin toggleable (and unpinned/relative by default).
+    // datasetPath is the pinned absolute <proc>.<ver>.<ds>; its already-encoded 3rd segment is
+    // the dataset's output name.
+    const pinnedPath = item.datasetPath;
+    const relPath = relativeDatasetPathFromCurrent(
+      activeProcess, processes, item.processId, item.processVersion, item.datasetPath.split('.')[2]);
+    const reachable = relPath != null;
 
-    if (cands.length === 1 && !isCurrent) {
+    // Only a genuinely unreachable single-candidate drop auto-pins silently; reachable datasets
+    // always open the menu (consistent with how the current process never auto-drops).
+    if (cands.length === 1 && !reachable) {
       appendLayerRef.current(buildLayer(cands[0], pinnedPath, data));
       clearDropError();
       return;
@@ -234,11 +238,12 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
       x: offset?.x ?? 0,
       y: offset?.y ?? 0,
       pinnedPath,
-      currentPath,
-      pinnable: isCurrent,
+      currentPath: relPath,
+      pinnable: reachable,
+      startPinned: !reachable,
       items: cands.map(c => ({ ...c, label: c.name })),
     });
-  }, [allDatasets, activeProcess]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [allDatasets, activeProcess, processes]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dropRef = useDatasetDrop(handleDatasetDrop);
 
@@ -273,9 +278,9 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
   // each path names, or the part with the selected part's name (see pinnedDatasets.js).
   useEffect(() => {
     if (!config?.layers || !processes?.length) return;
-    loadPinnedData(config.layers, processes, currentProject, currentPart, lazilyLoadedData,
+    loadPinnedData(config.layers, processes, activeProcess, currentProject, currentPart, lazilyLoadedData,
       (key, entry) => setLazilyLoadedData(prev => new Map(prev).set(key, entry)));
-  }, [config, processes, currentProject, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [config, processes, activeProcess, currentProject, currentPart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // An editing layer on a save point shows, and edits, the edit saved on it: load it into
   // the editor under the layer's own dataset path, the key its overlay reads.
@@ -641,6 +646,7 @@ export default function PlotView({ layoutConfig, parentUpdate, id, widget, inher
           y={dropMenu.y}
           items={dropMenu.items}
           pinnable={dropMenu.pinnable}
+          startPinned={dropMenu.startPinned}
           pinnedPath={dropMenu.pinnedPath}
           currentPath={dropMenu.currentPath}
           onPick={handleDropPick}
