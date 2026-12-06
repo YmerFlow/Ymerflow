@@ -27,16 +27,15 @@ re-runs).
 | 05 | [fragment-reuse](./05-fragment-reuse.md) (**content-addressed store**) | Content-key fragment store: resolve each fragment **link / attach / launch**; relocate output to `fragments/{hash}/`; **retryable FAILED**; **link-don't-copy** so a 2-line edit reruns 2 fragments, and a re-run started mid-flight **attaches** in-flight fragments | Missed reuse is always safe (it only ever recomputes); with the store empty you get 03's "launch every fragment" behaviour. See [fragment-store.md](./architecture/fragment-store.md) |
 | 06 | [join-concat](./06-join-concat.md) | `join` process: rootless → rooted for **line-partitioned** (non-overlapping) datasets (trivial concat) | New opt-in process type; closes the "can't export / feed a whole-survey consumer a rootless dataset" gap |
 | 07 | [grid-split](./07-grid-split.md) | `grid-split` process: repartition a survey into overlapping UTM cells, record per-cell core bbox | New opt-in process type; produces a rootless *gridded* dataset (viewable per-part; whole-survey view waits for 08's blend) |
-| 08 | [join-blend-and-sci](./08-join-blend-and-sci.md) | `join`'s blend branch (match by `sounding_id`, separable-bilinear); mark inversion fragmentable; full SCI flow | Extends the existing `join` with the overlapping-input branch; LCI/processing flows untouched |
+| 08 | [join-blend-and-sci](./08-join-blend-and-sci.md) | `join`'s blend branch (match overlap duplicates by `(line_id, xdist)`, log-linear separable-bilinear blend); mark inversion fragmentable; full SCI flow | Extends the existing `join` with the overlapping-input branch; LCI/processing flows untouched; no external dependency |
 | 09 | [manual-edits-as-parts](./09-manual-edits-as-parts.md) | Manual edit becomes a **dataset with one diff part per line** (via a new parts-map dataset-construction endpoint, frontend-driven reuse/replace/revert); delivers the edit-a-line / re-run-partial / edit-another-mid-flight scenario | Builds on 03+05; a single-file `diff` still works (forward-only), just without per-line reuse |
 
 ## External dependency
 
-Plans **05 (blend matching), 07, 08** need the **sounding-links** feature's
-survey-global `sounding_id`
-(`docs/plans/sounding-links-and-downline-distance.md`, branch `plan/sounding-links`,
-PR YmerFlow/Ymerflow#137). It must land before grid-split/join-blend. Plans 01–04
-and 06 (concat) do **not** depend on it.
+**None.** Join's blend (08) matches overlap-duplicated soundings by their
+**`(line_id, xdist)`** — a stable per-sounding key already present in the data and
+carried verbatim through split and inversion — so there is **no dependency on the
+sounding-links feature**. Every plan (01–09) can proceed on its own prerequisites.
 
 ## Two natural stopping points
 

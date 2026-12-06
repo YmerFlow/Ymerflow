@@ -66,10 +66,11 @@ requests + an in-browser merge.
   - `_fetchGeography` / `_fetchData`: only hit the root-file URL when it exists.
 - `libaarhusxyz.js`: no change needed — `_mergeXYZObjects` already merges parts;
   just ensure the rootless "all" path routes through the merge constructor.
-- `webxtile.js`: if there is no root tile, assemble from per-part tile pyramids (or,
-  minimally, surface a clear "this dataset has no root; view by part or join first"
-  state). webxtile's root-tile LOD math (`_rootBounds`, `_lodLevel`) assumes one
-  pyramid — **confirm scope** (see decisions).
+- `webxtile.js`: when there is no root tile, the **whole-survey view renders nothing**
+  (graceful empty — no assembly, no special messaging); a **per-part** view loads that
+  part's tile pyramid exactly as today (decision 1). No change to webxtile's root-tile
+  LOD math (`_rootBounds`, `_lodLevel`) — it only ever runs against a single part's
+  pyramid, never a synthesized whole.
 
 ### Backend
 - `Dataset.url` (`dataset.py:49-70`): return `None` when there is no root
@@ -91,17 +92,22 @@ requests + an in-browser merge.
 
 ## Design decisions to confirm
 
-1. **webxtile scope.** Full per-part tile assembly is more work than the XYZ/geojson
-   merge. Options: (a) implement rootless webxtile assembly now; (b) show a "needs
-   join / view by part" state for rootless webxtile datasets now and defer assembly.
-   Recommend (b) — webxtile is used for gridded/large raster outputs that will
-   normally be `join`ed before whole-survey viewing anyway.
-2. **DatasetSelector interim.** With `url` null and the info.json reference not yet
-   defined (03), what should picking a rootless dataset do? Recommend: render it,
-   but defer "what value gets stored" to 03 (no production process emits rootless
-   datasets between 02 and 03, so there's nothing to pick yet).
-3. **Root-assuming endpoints.** Leave untouched (no callers) vs. return a friendly
-   404. Recommend friendly 404 (cheap, avoids a confusing KeyError later).
+1. **webxtile scope — CONFIRMED: no whole-survey assembly; per-part works normally.**
+   Viewing a rootless webxtile dataset **as a whole shows nothing** (there's no root
+   tile to open — graceful empty, no special "needs join" messaging). Selecting a
+   **part** loads that part's webxtile exactly like any other data type. So `webxtile.js`
+   only needs to tolerate "no root → render nothing at the whole level" and keep
+   working per-part; no browser-side tile assembly is built.
+2. **DatasetSelector interim — CONFIRMED: tolerate null `url` now, defer stored-value
+   to 03.** In 02, `DatasetSelector` must render a rootless dataset without crashing on
+   a null `url`; *what value gets committed* stays as-is until 03 switches the reference
+   to the `info.json` URL. Safe because no production process emits rootless datasets
+   between 02 and 03 (only synthetic fixtures), so there is nothing to actually pick
+   yet.
+3. **Root-assuming endpoints — CONFIRMED: friendly 404.** `/dataset/{id}/data`,
+   `/geography`, and the `part_path == ""` branches return a clear 404 ("dataset has no
+   root — it is rootless; fetch a part") on a rootless dataset, rather than an opaque
+   `KeyError`/500. Cheap, and fails legibly if a future caller hits them.
 
 ## Validation — synthetic rootless fixture against live local deployment
 

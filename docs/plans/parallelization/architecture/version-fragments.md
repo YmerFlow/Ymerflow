@@ -62,6 +62,15 @@ with a single fragment (whose `part_path` is the root) in a single batch — one
 pod, one `run()` call, exactly today's behaviour. There is no separate
 non-fragmented code path.
 
+Whether a given process runs whole-dataset (one root fragment) or per-part (one
+fragment per part) is a **two-part choice**, kept distinct from execution
+concurrency: (1) the **fan-out mode** — a process *type* declares its capability as
+**whole-only / parts-only / either**, and when `either` the per-run choice is an
+ordinary **process parameter** (in the spec doc, hence in the content key); (2) the
+**`parallelism`** knob — how many pods the runnable fragments spread across — which is
+a resource request, not a process parameter. The mode decides how many fragments
+exist; `parallelism` only decides how many pods run them.
+
 ## Identity
 
 A version fragment's **stored identity is its content key** —
@@ -180,10 +189,13 @@ manual `kubectl delete` is currently required — is **out of scope for this
 plan**; the plan only requires that cancel address all `P` of a version's
 batches, and does not undertake to fix that orphaning.)
 
-The Job's `active_deadline_seconds` is a **per-pod** budget, so it must be scaled
-to the batch — the per-fragment deadline times the number of fragments in the
-batch. The runner additionally enforces the per-fragment budget inside its loop so
-one runaway fragment cannot consume the whole pod's deadline and starve the rest.
+The version's `deadline` is a **whole-run wall-clock budget** `T`, and the reserved
+resource envelope is **(cpu + ram) × parallelism × `T`**. Because the batch pods run
+in **parallel**, each pod's `active_deadline_seconds` is simply `T` (it loops its share
+of fragments within that window) — *not* a per-fragment budget times the batch size.
+The runner additionally enforces an in-loop per-fragment budget of the even share
+`T / (fragments in the batch)` so one runaway fragment cannot consume the whole pod's
+window and starve the rest.
 
 ## Output layout and assembly
 
@@ -219,22 +231,26 @@ Because every fragment writes into its own key-derived store dir
 different pods never collide, whatever the batching — so batching never affects
 the on-disk result.
 
-The version's canonical `info.json` is produced by a **dumb recursive merge** of
-its fragments' `index.json` markers. The merger knows nothing about datasets,
-parts, or fragments — it is a generic deep JSON merge: dicts union key-by-key
-recursively; leaf values must agree across markers, and a conflict (two markers
-asserting different values for the same leaf) is a **hard error**, not silently
-resolved — nothing in the design should ever produce one, so a conflict signals a
-bug. Merging the markers above yields exactly today's
+The version's canonical `info.json` is assembled by a **generic, process-agnostic
+merge** of its fragments' `index.json` markers: **take the first marker as the
+metadata base** (its `id`, `mime_type`, `dataset_name` — written by the process,
+and the same across one output's fragments) and **union the `parts` (and `files`)
+maps from all markers**. Part keys are distinct by construction (one fragment per
+part), so the union never collides — a duplicate key across markers would signal a
+bug. The merger knows nothing about datasets, parts, or process types; it copies
+opaque JSON. The result is exactly today's
 `{ id, mime_type, dataset_name, files, parts }`. A rootless dataset is just the
 case where no root fragment contributed, so the top-level `files` key is absent.
 
 Resolved details (flag in review if any is wrong):
 
-- **Shared dataset identity.** All fragments of one output dataset share a single
-  `dataset_id`; the coordinator assigns it and supplies the identity scalars
-  (`id`, `dataset_name`, `mime_type`) as the merge base, so they exist even when
-  there is no root fragment — no on-disk skeleton file is needed.
+- **Dataset identity comes from the fragments, not the backend.** The dataset-level
+  scalars (`id`, `mime_type`, `dataset_name`) are written by the process into each
+  fragment's marker; the merge takes them from the first marker. **The backend
+  assigns and knows nothing process-specific** — no coordinator-supplied merge base,
+  no on-disk skeleton file. (Reuse does not depend on the dataset `id`: downstream
+  keys on the per-part file URLs via fan-out narrowing, which are content-addressed
+  and stable even if the `id` is freshly minted per run.)
 - **Marker location.** Each fragment's `index.json` marker lives at its
   key-derived store path `fragments/{hash}/index.json`, listing the URLs of the
   data files it wrote under `fragments/{hash}/{batch_id}/` (see
@@ -254,11 +270,20 @@ Resolved details (flag in review if any is wrong):
 
 ## State derivation and failure
 
-A fragment has no Job of its own; its terminal state is **derived from its output
-artifact** once its batch's pod reaches a terminal state:
+A `VersionFragment`'s state is the outcome of **the specific attempt it bound to**
+(the batch it LAUNCHed or ATTACHed to; or DONE if it LINKed a prior DONE entry),
+**derived from that attempt's output artifact** once its batch's pod reaches a
+terminal state, and then **frozen** — it is *not* a live view of the shared store
+entry (see [`fragment-store.md`](./fragment-store.md), "Two state notions"). For the
+bound attempt:
 
 - its `index.json` marker is present → fragment **DONE**;
 - its marker is absent → fragment **FAILED**.
+
+Freezing is what keeps an *existing* version honest: a later version that re-runs the
+same key and succeeds flips the **store entry** to DONE (for future reuse) but must
+**not** touch an earlier version whose own attempt failed — that version stays FAILED,
+owning its batch's failure logs.
 
 DONE (and the output location) is thus the one durable fact recorded in storage;
 whether a not-yet-done key is RUNNING or FAILED, and which batch is computing it,

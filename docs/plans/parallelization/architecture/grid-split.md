@@ -33,10 +33,10 @@ soundings' projected (x, y) in the dataset's CRS.
 - **Alignment.** Cells are aligned to the **UTM zone origin**: cell boundaries
   fall at integer multiples of `S` from the zone origin. So a sounding at
   projected `(x, y)` has core cell `(i, j) = (floor(x / S), floor(y / S))`, and
-  cell `(i, j)`'s **core bbox** is `[i·S, (i+1)·S] × [j·S, (j+1)·S]`. Alignment is
-  deterministic and independent of the survey's own extent (the same zone + `S`
-  gives the same grid for any survey). An origin offset, if used, is expressed in
-  **whole cell sizes** and does **not** include the margin.
+  cell `(i, j)`'s **core bbox** is `[i·S, (i+1)·S] × [j·S, (j+1)·S]` (the core,
+  margin excluded). Alignment is deterministic and independent of the survey's own
+  extent (the same zone + `S` gives the same grid for any survey). **There is no
+  origin offset** — cells always fall at whole multiples of `S` from the zone origin.
 - **Which cells exist.** A cell is generated **iff at least one sounding has its
   position in that cell's core bbox**. There are **no empty cells**, and every
   cell has ≥1 core sounding. (Cells are discovered from the data, per decision 4.)
@@ -50,8 +50,8 @@ is a **symmetric halo of a fixed distance `d`** (CRS units) around the core bbox
 A sounding in the overlap between cells therefore appears in more than one cell
 part — once as a core sounding of its own cell, and again in each neighbour whose
 margin it falls into. After inversion those duplicates carry the same
-`sounding_id` (survey-global; see [`join.md`](./join.md) and the sounding-links
-feature) and are reconciled by join.
+**`(line_id, xdist)`** (flightline id + downline distance, already in the data and
+carried through unchanged; see [`join.md`](./join.md)) and are reconciled by join.
 
 `d` is a user parameter and must be **≥ the inversion's lateral-constraint range**;
 matching `d` to the inversion parameters is the **user's responsibility** — the
@@ -65,11 +65,13 @@ A rootless dataset in today's on-disk layout minus the root
 - **Part naming:** `part_path = parts/cell_<i>_<j>`.
 - Each cell part is written in the usual per-part formats (msgpack, geojson,
   stats, …), exactly as flightline parts are today.
-- **Recorded per part:** the cell's **core bbox** (in the dataset CRS), stored
-  alongside the part's `files` in `info.json`. This is the geometry
-  [join](./join.md) uses to compute blend weights (weight 1 at a cell's own
-  core-bbox edge, 0 at the adjacent cell's core-bbox edge). The margin distance
-  `d` is a split parameter and is recorded as provenance; join does not need it.
+- **Recorded per part:** a per-cell **`gridding`** block stored alongside the part's
+  `files` in `info.json` — `parts/cell_<i>_<j>.gridding = { bbox: [x0,y0,x1,y1],
+  margin: d }`. `gridding.bbox` is the cell's **core bbox** (in the dataset CRS), the
+  geometry [join](./join.md) uses to compute blend weights (weight 1 at a cell's own
+  core-bbox edge, 0 at the adjacent cell's core-bbox edge); `gridding.margin` is the
+  halo distance `d`, recorded as provenance (join does not need it). This is a pure
+  split↔join contract.
 
 No root file is written — producing a whole survey from these overlapping parts
 requires the blend, which is [join](./join.md)'s job.
@@ -77,6 +79,6 @@ requires the blend, which is [join](./join.md)'s job.
 ## Dependencies
 
 - The dataset must carry a **CRS / UTM zone** (decision 5).
-- The **sounding-links** feature's survey-global `sounding_id` must be present and
-  carried through inversion, so join can match the duplicated overlap soundings
-  (plan `docs/plans/sounding-links-and-downline-distance.md`).
+- Each sounding must carry **`(line_id, xdist)`** (flightline id + downline distance),
+  carried through split and inversion unchanged, so join can match the duplicated
+  overlap soundings. This is already in the data — **no external feature required**.

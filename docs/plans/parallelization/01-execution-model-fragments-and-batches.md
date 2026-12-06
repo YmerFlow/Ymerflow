@@ -45,8 +45,21 @@ Process
          └─ Batch 0 → one Job/pod        (exactly one; owns k8s_job_name, billing clock)
 ```
 
-Two new tables; the execution/billing columns **move off `ProcessVersion` onto
-`Batch`**; `ProcessVersion.state` becomes a **derived roll-up** of its fragments.
+Two new tables; the execution/billing/**log** columns **move off `ProcessVersion` onto
+`Batch`** (a `Batch` is one pod/Job; logs are per-pod); `ProcessVersion.state` becomes
+a **derived roll-up** of its fragments. A `VersionFragment`'s state is the outcome of
+the `Batch` it **bound to**, derived from that batch's terminal status and then
+**frozen** — the value you read for *this* version, never retroactively changed by a
+later version. Logs attribute via `VersionFragment → Batch`.
+
+In 01 this is the degenerate **1 : 1 : 1** case (one version, one root fragment, one
+batch). Later plans generalise the fragment↔batch relationship — [04](./04-parallelism-batching.md)
+packs **many fragments into one batch/pod**, and [05](./05-fragment-reuse.md) lets a
+fragment be run by **several batches over time** (retries) and **shared** across
+versions (attach), with the content-addressed **store-entry status** (live, for reuse)
+kept separate from the frozen per-`VersionFragment` state (see
+[fragment-store.md "Two state notions"](./architecture/fragment-store.md)). None of
+that is in 01.
 
 ### `VersionFragment`
 
@@ -60,7 +73,9 @@ no store and no reuse, so a fragment is just a per-version row. Columns:
 
 - `id` PK, `process_version_id` FK, `part_path` (String), `state`
   (`ProcessState`-valued: QUEUED/STARTING/RUNNING/DONE/FAILED), `batch_id` FK
-  nullable (a linked/attached fragment — 05 — has none; here always set).
+  nullable — the batch this fragment bound to. A **linked** fragment (05) binds to no
+  batch; a **launched or attached** fragment (05) binds to one; in 01 it is always set
+  (the single batch).
 - Content-key / store-location columns (`content_key`, output location,
   `consumed_input_urls`, …) are **not** added here — they land in
   [05](./05-fragment-reuse.md). This plan adds only addressing + state + batch link.
@@ -88,9 +103,12 @@ recompute it from the fragments** on every fragment/batch transition:
 - all fragments DONE → version DONE (after outputs);
 - any fragment FAILED (and none still running) → version FAILED.
 
-With one fragment this is identical to today. A single helper
-`ProcessVersion.recompute_state(db)` is the only writer of `state`; `update_state`
-is reworked to go through it.
+With one fragment this is identical to today. **The roll-up is maintained by model
+methods, not by orchestration code:** persisting a fragment calls
+`VersionFragment.save()`, which calls `self.version.update_state()` to recompute and
+persist the version `state` from its fragments. `update_state` (the existing method,
+reworked) is thus the single writer of `state`, invoked from the model layer so the
+invariant can't be forgotten at a call site.
 
 ## Changes
 
@@ -141,19 +159,34 @@ is reworked to go through it.
 
 ## Design decisions to confirm
 
-1. **Derive-and-persist `state` vs pure property.** This plan recommends keeping the
-   `state` column as a recomputed roll-up (preserves the index + all `state` filters
-   + the WS refetch). Confirm over a pure Python property.
-2. **Where `resource_requests`/`deadline_seconds` live.** Recommend keeping them on
-   `ProcessVersion` (they describe the requested run); the per-pod deadline is
-   derived per batch in 04. Confirm.
-3. **Log fields on batch.** Log retrieval is per-pod, so `log_*` move to `Batch`.
-   Confirm (alternative: keep a version-level log view aggregating batches — not
-   needed until 04).
-4. **Migration backfill of in-flight versions.** Recommend running the migration with
-   the system quiesced (no running jobs); a non-terminal version at migration time
-   gets a batch carrying its live `k8s_job_name` so the post-restart orphan sweep
-   re-attaches. Confirm the operational procedure.
+1. **`state` representation — CONFIRMED: derive-and-persist via model methods.** Keep
+   the `state` column (preserves the index + all `state` filters + the WS refetch),
+   recomputed by `update_state` as the single writer, **invoked from the model** —
+   `VersionFragment.save()` → `self.version.update_state()` — not from orchestration
+   call sites.
+2. **Resource requests — CONFIRMED: on `ProcessVersion`.** `cpu`, `ram`,
+   **`parallelism`** (number of parallel workers), and the **deadline** (a whole-run
+   wall-clock budget) all live on `ProcessVersion` — they describe the requested run.
+   The reserved resource envelope is **(cpu + ram) × parallelism × deadline**. The
+   deadline is applied **per pod** as its `active_deadline_seconds` (pods run in
+   parallel, each looping its share of fragments within that window) — *not* a
+   per-fragment budget × batch size. (`parallelism` and the per-pod deadline wiring are
+   used by [04](./04-parallelism-batching.md); this supersedes 04's earlier
+   per-fragment-deadline model.)
+3. **Log fields — CONFIRMED: on `Batch`.** Logs are per-pod, so `log_*` live on
+   `Batch`; a `VersionFragment` reaches its logs via the batch it bound to
+   (`VersionFragment → Batch`). This is what keeps failure logs correctly attributed
+   to the version whose attempt failed, even after a later version re-runs the same key
+   and succeeds (frozen state; see 01 #1 and
+   [fragment-store.md "Two state notions"](./architecture/fragment-store.md)). A
+   version-level aggregated log view (across batches) is deferred — not needed until
+   04, and the UI can fetch per-batch.
+4. **Migration — CONFIRMED: quiesce (no jobs running).** Apply the migration in a
+   maintenance window with no running jobs, so every backfilled version is terminal and
+   there is no live-Job handoff to get right. The in-flight-handoff path is **not**
+   supported — operators must drain first.
+5. **Naming — CONFIRMED: `VersionFragment`** for the model class and throughout the
+   docs. No rename.
 
 ## Validation — behaviour-identical regression against live local deployment
 
@@ -187,8 +220,12 @@ cancel, and restart-recovery; fail = any divergence.
 - `backend/alembic/versions/<new>.py` — tables + backfill + column drop.
 - `backend/routers/processes.py` — cancel operates on the version's batch(es).
 - `backend/routers/internal.py` — refresh-token lookup on the batch.
-- `backend/services/job_orchestrator.py` — Job name may incorporate `batch_index`
-  (`process-{id}-v{version}-b{batch}`); with one batch keep `-b0` or omit — confirm.
+- `backend/services/job_orchestrator.py` — **Job name = the batch's UUID** (= its
+  `k8s_job_name`, and the `{batch_id}` storage dir, 05); identity goes in k8s metadata:
+  **labels** `project_id`/`process_id`/`version`/`batch_index` (id-safe, selectable)
+  and **annotations** `project_name`/`process_name` (human-readable, arbitrary) — not
+  the name (see 04 #4). Replaces today's `process-{id}-v{version}` name scheme; anything
+  parsing the old name reads a label or the DB.
 
 ## Not doing (deferred to later plans)
 

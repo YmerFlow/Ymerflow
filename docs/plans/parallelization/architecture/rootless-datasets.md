@@ -74,10 +74,13 @@ It is the only thing that writes a real whole-survey file.
   covers viewing; you run join when you want a persisted root (export, or to feed
   a non-fragmented whole-survey process).
 - For **gridded datasets**, the parts are grid cells with overlapping margins, so
-  a plain concatenation would double-count the overlaps. Join is *required* here:
-  it **blends** the overlaps (linear gradient across the overlap) to produce a
-  correct whole. Reader-side naive assembly is not valid for overlapping parts, so
-  viewing a gridded survey as a whole goes through a join first.
+  a plain concatenation would double-count the overlaps. Reader-side naive assembly
+  is therefore not valid for overlapping parts, so the current viz has no valid
+  *whole* view of a gridded rootless dataset — the UI shows what it can (per-cell).
+  A correct whole comes from running join, which **blends** the overlaps (linear
+  gradient across the overlap); join is an ordinary process run for that purpose, not
+  a view-time prerequisite (and whether a gridded dataset can be whole-visualized
+  directly is a dataset-type capability that could evolve).
 
 The join process's mechanics (blend, and whether it re-partitions its output back
 into line parts) are specified in its own architecture doc.

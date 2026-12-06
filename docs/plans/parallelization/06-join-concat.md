@@ -67,20 +67,31 @@ i.e. the non-fragmentable path from 01/03 — nothing new in the execution layer
 
 ## Design decisions to confirm
 
-1. **Parts: re-emit vs link.** On the concat path the input's line parts are
-   unchanged. Join can (a) re-serialise them under its own dataset prefix (simplest,
-   matches `write_dataset` today) or (b) **link** them to the input's part URLs
-   (link-don't-copy, 05) and only newly write the root. Recommend (a) for this plan's
-   simplicity, with (b) as a follow-up optimization once 05's helper exists (join
-   isn't on the per-edit hot path, so the copy cost is acceptable initially).
-2. **Where join reads parts:** via the input `info.json` manifest + `localize_urls`
-   over the part URLs (recommended — same machinery every process uses). Confirm the
-   merge uses `libaarhusxyz`'s existing multi-XYZ merge (Python side) analogous to
-   `_mergeXYZObjects`.
-3. **Optional vs required for viewing:** for line parts, reader-side assembly (02)
-   already covers *viewing* — join is **optional**, run when you want a persisted
-   root (export / feed a whole-survey process). Confirm the UI messaging (don't force
-   a join just to view line-partitioned rootless data).
+1. **Parts — CONFIRMED: link (copy URLs), write only the root.** On the concat path the
+   input's line parts are unchanged, so join's `run()` writes the new root and an
+   `index.json` whose `parts` map **copies the input's part URLs verbatim** (a trivial
+   string copy — not a coordinator/SDK task, just what this whole-dataset process emits
+   in its own manifest); only the root is newly written. This is *less* work than
+   re-serialising (the parts aren't rewritten at all; the root is O(survey) either way)
+   and keeps part-URL stability for anything that later consumes join's output per
+   line. No producer-side SDK helper is involved.
+2. **How join reads/merges parts — CONFIRMED (sound design).** Read parts via the input
+   `info.json` manifest + `localize_urls` (the standard machinery), merge with
+   `libaarhusxyz`'s multi-XYZ merge (Python side, analogous to the frontend
+   `_mergeXYZObjects`) to assemble one whole `XYZ`, then write the root. Only
+   open item is a **code check at implementation**: confirm that multi-XYZ merge exists
+   Python-side (add it if not) — not a design decision.
+3. **Viewing — CONFIRMED: the UI visualizes whatever it can; join is never a view
+   step.** The UI renders what a dataset's type supports, rootless or not; **join and
+   split are ordinary process types** the user runs for their own purpose (persist a
+   rooted / blended / repartitioned dataset), not UI-mandated prerequisites for
+   viewing. For line-partitioned rootless data, 02's client-side merge already shows the
+   whole; for gridded (overlapping) data the current viz can't show a correct whole
+   (naive merge double-counts), so the UI simply shows what it can (per-part) — a
+   property of the **dataset type's visualization capability that can evolve** (a
+   future type/change could whole-visualize a gridded rootless dataset directly), not a
+   hard "must join first" rule. You run join to get a persisted root (export / feed a
+   non-fragmented whole-survey process) or a blended whole (gridded), for its own sake.
 
 ## Validation — against live local deployment
 
@@ -111,11 +122,13 @@ rooted dataset identical in content to the client-merged whole.
   (confirm module home), registered in the package's `ymerflow.process_types` entry
   points.
 - `setup.py` / the aem-processes package entry points — register `join`.
-- Reuses `dataset_utils.write_dataset` / `DatasetWriter.write()` unchanged for the
-  rooted output; reuses `localize_urls` + the input `info.json` manifest (03) to read
-  parts.
-- (Optional, decision 1 follow-up) `dataset_utils` link-don't-copy for unchanged line
-  parts once [05](./05-fragment-reuse.md) lands.
+- Writes the **root** via `dataset_utils` (the root-writing path of `DatasetWriter`),
+  then emits an `info.json` whose `files` is the new root and whose `parts` map
+  **copies the input manifest's part URLs verbatim** (decision 1 — link, don't
+  re-serialise). Reuses `localize_urls` + the input `info.json` manifest (03) to read
+  the parts for building the root. This is a small writer path ("write root + reference
+  these part URLs"), not the full `write_dataset` (which would needlessly rewrite the
+  parts).
 
 ## Not doing
 

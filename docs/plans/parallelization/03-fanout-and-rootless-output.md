@@ -48,11 +48,23 @@ otherwise unchanged by that move.
 
 ## Design
 
-### 1. Fragmentable declaration
-A process type declares `fragmentable = True` (class attribute / an entry in its
-registered schema metadata). Non-declaring types are the degenerate single-root-
-fragment case from 01 — **no code path forks for them**; they are simply a fan-out
-that yields one `root` fragment.
+### 1. Fragmentation capability (three-way) + per-run mode parameter
+A process type declares its **fragmentation capability** — one of:
+- **whole-only** — only ever runs on the whole dataset (one `root` fragment); the
+  default for existing types, preserving today's behaviour (e.g. grid-split, join,
+  whole-survey consumers);
+- **parts-only** — only ever runs per part (always fans out);
+- **either** — supports both, and the per-run choice is exposed as a **process
+  parameter** (a boolean, e.g. `per_part`) among the process's params — **not** in the
+  resource panel.
+
+Both modes reduce to the **same** fan-out machinery: whole-only yields one fragment at
+the `root` part; per-part yields one fragment per input part. **No code path forks** —
+it's only *how many* fragments the fan-out yields. The capability is a **type**
+property; the mode (when `either`) is a **per-run parameter** that lives in the spec
+doc, so it's part of the content key (toggling whole↔parts re-keys everything, 05).
+This is distinct from **concurrency `P`** (how many parts run at once), which is a
+resource-panel field (04).
 
 ### 2. Input reference = `info.json` URL (the manifest)
 Per [rootless-datasets.md "The `url` field"](./architecture/rootless-datasets.md), a
@@ -83,12 +95,14 @@ Replacing "build one Job" for a fragmentable version:
   reuse) and go into **one `Batch`** (one pod); multi-batch is 04.
 
 ### 4. Runner: loop over a fragment list + atomic `index.json` marker
-- **Protocol change:** the batch pod receives an **ordered list** of per-fragment
-  parameter sets (each `{part_path, parameters}`) instead of a single
-  `PARAMETERS_JSON` — e.g. a new `FRAGMENTS_JSON` env var (degenerate =
-  single-element list, which is how 01's non-fragmentable processes run too, so the
-  loop is uniform). The runner loops, calling `process_class.run(...)` once per
-  fragment through the existing `localize_urls` machinery, unchanged.
+- **Protocol change:** `PARAMETERS_JSON` carries either a **bare fragment** (the
+  single/non-fragmented case — today's exact payload, so an **old-environment runner
+  reads it unchanged**) or an **ordered list** of per-fragment parameter sets (each
+  `{part_path, parameters}`) for fan-out. The new runner normalizes
+  (`if not isinstance(p, list): p = [p]`) and loops, calling `process_class.run(...)`
+  once per fragment through the existing `localize_urls` machinery, unchanged. Keep the
+  `PARAMETERS_JSON` variable name (a rename would hide the single-case payload from old
+  runners).
 - **Each fragment writes only its slice** of the dataset dir and its **`index.json`
   marker beside its data** (version-fragments.md "Output layout and assembly"):
   - a line fragment `L050` → `parts/L050.index.json` =
@@ -106,27 +120,30 @@ Replacing "build one Job" for a fragmentable version:
 - A fragment whose `run()` raises is logged (traceback to pod logs, never swallowed)
   and **skipped**; the pod continues. It writes no marker → it is FAILED.
 
-### 5. `DatasetWriter` split: per-part write + marker
-`DatasetWriter` today writes root + all parts + one complete `info.json`. Refactor so
-a fragmentable process writes **one part** and its **`index.json` marker**:
-- Add a mode (or a sibling writer) that, given one part's slug + data, writes
-  `parts/<slug>.*` and `parts/<slug>.index.json` (the marker), and writes **no
-  root**. The shared `dataset_id` and the identity scalars (`id`, `dataset_name`,
-  `mime_type`) are supplied by the coordinator as the **merge base** so they exist
-  even with no root fragment (version-fragments.md "Shared dataset identity").
+### 5. `DatasetWriter`: per-part write + marker (`write_part_fragment`)
+`DatasetWriter` today writes root + all parts + one complete `info.json`. Add a
+`write_part_fragment(...)` method (03 #2) so a fragmentable process writes **one part**
+and its **`index.json` marker**:
+- given one part's slug + data, write `parts/<slug>.*` and `parts/<slug>.index.json`
+  (the marker), **no root**. The marker carries both the dataset-level **metadata
+  scalars** (`id`, `mime_type`, `dataset_name` — written by the process's `run()`, as
+  the whole-dataset `write()` already does) **and** this part's `files` entry. The
+  backend supplies **nothing** — it knows no process specifics.
 - The existing whole-dataset `write()` path stays for non-fragmentable processes
   (root + parts + complete info.json), so nothing regresses.
 - The `write_part` slug rule (`slugify(str(line_id))`) is unchanged and is the SDK's
   single part-naming code path (reuse.md relies on this alignment-by-construction).
 
-### 6. Backend: recursive merge → canonical `info.json`
+### 6. Backend: generic merge → canonical `info.json`
 - After the batch reaches a terminal state and every fragment is DONE, the backend
-  performs a **dumb recursive JSON merge** of all fragment markers
-  (`parts/<slug>.index.json` + `root.index.json` if any) into the dataset `info.json`
-  (version-fragments.md "Output layout and assembly"): dicts union key-by-key; a leaf
-  **conflict is a hard error** (signals a bug). The merge base carries the identity
-  scalars. A rootless dataset is just the case where no root marker contributed, so
-  the top-level `files` key is absent.
+  performs a **generic, process-agnostic merge** of the fragments' markers
+  (`parts/<slug>.index.json` + `root.index.json` if any) into the dataset `info.json`:
+  **copy the metadata scalars (`id`, `mime_type`, `dataset_name`) from the *first*
+  fragment's marker, then union the `files`/`parts` maps from *all* markers** (part
+  keys are distinct by construction, so the union has no collisions). The backend reads
+  and copies opaque JSON — it does **not** know or supply any scalar. A rootless
+  dataset is just the case where no root marker contributed, so the top-level `files`
+  key is absent.
 - This **replaces/extends** `_create_outputs`' single-`info.json` read: the backend
   now assembles `info.json` from the markers first (metadata-only, JSON, no part
   bytes — stays within the lightweight-coordinator rule), then creates the `Dataset`
@@ -143,22 +160,37 @@ success.)
 
 ## Design decisions to confirm
 
-1. **Runner protocol:** `FRAGMENTS_JSON` list env var (recommended, uniform for the
-   degenerate case) vs. keeping `PARAMETERS_JSON` for single and adding a list only
-   for fragmentable. Recommend the uniform list.
-2. **`DatasetWriter` shape:** add a `write_part_fragment(...)` entry point on
-   `DatasetWriter` vs. a thin sibling writer. Recommend a method on `DatasetWriter`
-   so the single slug/stats/geojson logic stays in one place.
-3. **Which process type is the first fragmentable vehicle** for validation. Recommend
-   the **processing** step (`yf_processing_process.py` / `processing_process.py`) —
-   it maps cleanly per flightline and is on the fast-iteration hot path. Inversion
-   (LCI) is the second; SCI inversion waits for grid-split (07/08).
-4. **Merge-base provenance:** coordinator supplies `{id, dataset_name, mime_type}`.
-   Confirm it writes a tiny `info.base.json` the merger seeds from, vs. passes them
-   in-process. Recommend in-process (no skeleton file), per the architecture.
-5. **Empty-part semantics** for the chosen vehicle: what a fragment does when one of
-   its inputs has no part by that name (the process author's call per reuse.md).
-   Confirm for the processing step.
+1. **Runner protocol — CONFIRMED: `PARAMETERS_JSON` carries a fragment *or* a list of
+   fragments; the new runner normalizes.** The single/non-fragmented case is sent as a
+   **bare top-level fragment** (exactly today's payload) so an **old-environment runner
+   reads it unchanged** — the back-compat requirement. Fan-out sends a **list** of
+   per-fragment `{part_path, parameters}`. The new runner coerces with
+   `if not isinstance(p, list): p = [p]` and then loops, so one code path handles both
+   and nothing breaks for old environments. (Keep the `PARAMETERS_JSON` variable — a
+   rename would hide the single-case payload from old runners.)
+2. **`DatasetWriter` shape — CONFIRMED: a new `write_part_fragment(...)` method on the
+   existing `DatasetWriter`** (not a sibling class), so the single slug/stats/geojson
+   logic stays in one place; the existing whole-dataset `write()` is kept for
+   non-fragmentable producers. The method is **prefix-parameterized** so the same code
+   writes beside the version dataset dir in 03 and into `fragments/{hash}/{batch_id}/`
+   once 05 relocates it.
+3. **First fragmentable vehicle — CONFIRMED: the ymerflow-processing step**
+   (`yf_processing_process.py` / `_PipelineProcess`) — maps cleanly per flightline, on
+   the fast-iteration hot path, and the same vehicle [09](./09-manual-edits-as-parts.md)
+   builds on. LCI inversion is the natural second; SCI inversion waits for grid-split
+   (07/08).
+4. **Merge is generic and process-agnostic — CONFIRMED.** The backend knows **nothing**
+   about any process type and supplies **no** scalars. The merge **copies the metadata
+   scalars (`id`, `mime_type`, `dataset_name`) from the first fragment's `index.json`**,
+   then **unions the `files`/`parts` maps from all fragments' markers**. The scalars
+   are written by the process's `run()` into each marker; no coordinator merge-base, no
+   `info.base.json` skeleton.
+5. **Empty-part semantics — CONFIRMED: already handled.** The processing pipeline
+   already treats a **null/absent edit dataset as "no edit applied"**. So when a line
+   has no edit part, narrowing produces a **null** edit parameter for that fragment and
+   the pipeline is a no-op/passthrough for it — **no new handling needed**, and this is
+   fine everywhere. (Narrowing represents "this input has no part by this name" as a
+   null value for that parameter.)
 
 ## Validation — fragmentable process end-to-end against live local deployment
 

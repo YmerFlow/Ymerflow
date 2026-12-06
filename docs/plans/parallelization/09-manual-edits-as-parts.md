@@ -67,22 +67,32 @@ part (`extract_dependencies` keys on `/datasets/{id}/` **at any depth**,
 ## Design
 
 ### 1. New dataset-construction endpoint (manifest-only, no reconstruction)
-`POST /projects/{id}/datasets` taking a **parts map of URLs**:
+`POST /projects/{id}/datasets` whose body is the **client-facing dataset
+representation** — the same `parts`/`files` map the read side serves via
+`Dataset.to_dict` (`{ dataset_name?, mime_type, parts: { files?, parts: { "<slug>": {
+files: { "<mime>": "<url>" } } } } }`). So construction is symmetric with reading:
+**GET a (rootless) dataset's representation → modify the parts map → POST it back**.
+It is the **write-side inverse of the read path**:
+- writes **only the `info.json` manifest** (rootless — `parts` populated, no root
+  `files`), assigns a fresh `dataset_id`, inserts the `Dataset` row — **no bytes
+  copied, no server-side merge/reconstruction**;
+- **server-owned fields are re-minted/ignored** (`id` fresh, `process_id`/
+  `process_version_id` null — it is user-constructed, not a process output), so a
+  caller can round-trip a whole `to_dict` blob;
+- **URL translation mirrors the read path**: incoming `/files/...` HTTP URLs are
+  translated back to storage URLs on write (inverse of `storage_url_to_http_url`), so
+  the stored `info.json` matches every other dataset on disk.
 
-    { dataset_name?, mime_type, parts: { "<slug>": { files: { "<mime>": "<url>" } } } }
-
-It writes **only the `info.json` manifest** (rootless — `parts` populated, no root
-`files`), assigns a `dataset_id`, and inserts the `Dataset` row — **no bytes copied,
-no server-side merge/reconstruction**. The URLs are whatever the caller supplies:
-prior part URLs (→ link, write-once ≡ same bytes) or freshly uploaded ones. This is a
-first-class "register a dataset from parts" capability; manual edits are its first
-caller.
+The URLs are whatever the caller supplies: prior part URLs (→ link, write-once ≡ same
+bytes) or freshly uploaded ones. It is a first-class, **general-purpose** "register a
+dataset from its representation" capability; manual edits are its first caller.
 
 ### 2. The frontend controls reuse / replace / revert
 On save, the frontend (`saveAllDiffs`) partitions the edited soundings **by
-flightline** (it has the line structure) and, for each touched line, uploads that
-line's diff via the existing upload path. It then builds the parts map for the **new**
-edit dataset:
+flightline** (it has the line structure) and, for each touched line, builds that
+line's diff **against that line's part XYZ** (so `apply_idx` is positional within the
+part — see decision 1) and uploads it via the existing upload path. It then builds the
+parts map for the **new** edit dataset:
 - **reuse** — carry the previous edit dataset's URL for every untouched line (link);
 - **replace** — point a re-edited line at its new uploaded URL;
 - **revert** — omit the line's part (→ the fragment sees the edit input **empty** →
@@ -92,21 +102,28 @@ Chaining is just "start from the previous edit dataset's parts map and swap entr
 so successive edits accumulate. It POSTs the map to §1, gets the new edit dataset's
 `info.json` URL, and sets **that** as the save-point step's `diff`.
 
-### 3. `diff` references a dataset, not a file
-`ManualEditUrl` becomes a **dataset reference** — the edit dataset's `info.json` URL,
-carrying the dataset marker (`x-format: dataset` + the manual-edit media type) so the
-frontend renders the parts-dataset edit flow and the backend discovers it as a
+### 3. `diff` references a dataset, not a file (in the new aem-processes code)
+In the **new** aem-processes code, the save-point step's `diff` becomes a **dataset
+reference** — the edit dataset's `info.json` URL — typed `x-format: dataset` and
+**requiring the xyz-diff mime type** (decision 5; an edit dataset is a dataset whose
+main `mime_type` is an xyz-diff). That makes the frontend render the parts-dataset edit
+flow and filter the selector to edit datasets, and the backend discover it as a
 dataset-valued parameter. Because the reference is a `/datasets/{id}/info.json` URL,
 fan-out enumerates it and **narrows it per part** exactly like `input_data`: fragment
 `L050` gets the edit dataset narrowed to its `L050` diff part, or **empty** if that
-line has no edit.
+line has no edit. The **old** code keeps `diff` as a single-file `ManualEditUrl`
+(whole-survey, no fan-out); the two forms are selected by which environment/code a
+process version pins (decision 4), and the UI branches on the schema it gets for that
+environment.
 
 ### 4. Per-fragment diff application
 `save_intermediate_and_apply_diff` / `apply_manual_edits` run **inside each fragment's
 pipeline** on that fragment's narrowed inputs: the line's diff part is applied to the
 line's survey data; an **empty** edit part is a no-op passthrough (the
-"run() must handle an empty part" contract, reuse.md). No change to the diff math —
-only its input is now one line's slice instead of the whole survey.
+"run() must handle an empty part" contract, reuse.md). Because `apply_idx` is
+positional in the part the diff was built against (decision 1), it lines up by
+construction — **the diff format, column name, and libaarhusxyz application function
+are unchanged**; only the input is now one line's slice instead of the whole survey.
 
 ### 5. The scenario, realised
 - Edit `L050` → new edit dataset (parts: `{L050}`) → re-run: survey parts unchanged,
@@ -127,27 +144,43 @@ coordinator-driven, edit-dataset reuse is frontend-driven here).
 
 ## Design decisions to confirm
 
-1. **Diff keying within a part: `apply_idx` (per-line, local) vs. survey-global
-   `sounding_id`.** A per-line diff keyed by local `apply_idx` is self-contained but
-   fragile to re-indexing; keying by `sounding_id` (sounding-links) is narrowing-robust
-   but adds that dependency to this plan. Recommend `sounding_id` **if** sounding-links
-   is already present on the vehicle survey; else per-line `apply_idx`. Confirm.
-2. **Where the per-line partition happens:** frontend-side in `saveAllDiffs` (it has
-   the line structure and already builds the diff columns). Recommend frontend;
-   confirm no backend splitting is wanted.
-3. **Construction endpoint shape/auth:** `POST /projects/{id}/datasets` with the parts
-   map (§1), membership-write-gated like other project writes. Confirm the route and
-   whether it's general-purpose (any parts dataset) or edit-scoped (recommend
-   general-purpose — edits are just the first caller).
-4. **Backward compatibility (forward-only):** existing saved versions whose `diff` is
-   a single-file URL keep working (the step still downloads and applies that file
-   whole-survey) but get **no per-line reuse**. New edits produce parts datasets. No
-   migration of historical edit files. Confirm this forward-only stance (consistent
-   with 05's migration).
-5. **Media-type / widget marker:** reuse `application/x-geophysics-xyz-model` on the
-   now-dataset-valued `diff`, plus `x-format: dataset`, so `stepIsSavePoint`
-   (`inUseDiffs.js:150`) and the dataset selector both still recognise it. Confirm the
-   marker combination.
+1. **Diff keying within a part — CONFIRMED: unchanged `apply_idx`.** `apply_idx` is
+   just the sounding's **positional index in the XYZ the diff was built against**, so
+   the frontend builds each per-line diff **against that line's part XYZ** and it lines
+   up by construction when the fragment applies it to the same part. **No new keying,
+   no `sounding_id`, no sounding-links dependency** — the diff format, the column name,
+   and the libaarhusxyz application function (`xyz.df_apply`, all internal) are
+   **unchanged**.
+2. **Where the per-line partition happens — CONFIRMED: frontend-side** in
+   `saveAllDiffs` — it already has the line structure and the snapshot data, and it
+   builds each line's diff against that line's part (which is what makes #1 line up).
+   No backend splitting.
+3. **Construction endpoint — CONFIRMED: general-purpose `POST /projects/{id}/datasets`,
+   body = the client dataset representation** (write-side inverse of `to_dict`, §1),
+   membership-write-gated. Validation is **light**: referenced URLs must resolve under
+   the project's own storage (reject cross-project/arbitrary URLs); no byte I/O. Fresh
+   `dataset_id`, process fields null, HTTP→storage URL translation on write.
+4. **Backward compatibility — CONFIRMED: environment-versioned, no migration.** The
+   diff form is a property of the **aem-processes code in the environment**, not a
+   global switch: **old environment → old code → single whole-survey diff → no
+   fan-out** (behaves exactly as today); **new environment → new code → per-line
+   parts-dataset diff → fan-out + reuse**. The two coexist because they are coupled —
+   a legacy whole-survey diff only ever runs on old code (which never narrows), and new
+   code only ever gets the new parts form, so the `apply_idx` frames always match. The
+   **UI handles both**, branching on the save-point's `diff` **schema** (from the
+   environment's process-type schema). There is **no automatic upgrade** and **no
+   conversion of historical diffs** — moving to the new form is the user deliberately
+   switching the process's environment to a new aem-processes version.
+5. **Marker — CONFIRMED: `x-format: dataset` requiring the xyz-diff mime type.** The
+   `diff` becomes a dataset param using the **existing required-mediatype key** on
+   `x-format: dataset` (what `DatasetSelector.targetMediatypes` already filters on); an
+   **edit dataset is a dataset whose main `mime_type` is an xyz-diff**. No bespoke
+   save-point marker — `stepIsSavePoint` keys on "the `diff` param is a dataset
+   requiring the xyz-diff mime type". **Prerequisite cleanup:** give xyz diffs a
+   **distinct main mime type**, separate from models and data (today
+   `application/x-geophysics-xyz-model` conflates diff and model) — so the selector can
+   filter edit datasets apart from model/data datasets. Confirm the exact diff
+   mime-type string and the required-mediatype schema key name against the code.
 
 ## Validation — against live local deployment
 
@@ -167,8 +200,10 @@ MCP server (CLAUDE.md rule 11).
 5. **Endpoint is manifest-only:** confirm the construction POST writes just `info.json`
    (no part bytes copied) and that linked parts reference the prior URLs verbatim
    (byte-for-byte identical).
-6. **Legacy diff still works:** an existing version with a single-file `diff` still
-   applies correctly (forward-only), just without per-line reuse.
+6. **Legacy diff on the old environment:** a version pinning the old aem-processes
+   environment still applies its single-file whole-survey `diff` correctly (old code,
+   no fan-out) — unchanged from today; switching that process to the new environment
+   is what moves it to the per-line parts form (no auto-conversion).
 
 Pass = a one-line edit recomputes one fragment; chained edits accumulate; a mid-flight
 edit attaches; revert passes through; the endpoint copies no bytes; legacy diffs
@@ -183,13 +218,21 @@ unaffected.
 - `deps/ymerflow-processing/.../filters/save_point.py` +
   `.../filters/cull_manual_edits.py` — `diff` consumes a (narrowed, possibly empty)
   per-line dataset part; empty = passthrough; diff keyed per decision 1.
-- `deps/aem-processes/.../yf_processing_process.py` — the `diff` step param typed as a
-  dataset reference (info.json URL) with the dataset marker.
-- `frontend/src/ProcessContext.jsx` (`saveAllDiffs`) — partition edits by line, upload
-  per-line diffs, build the parts map (reuse/replace/revert + chaining), POST to the
-  construction endpoint, set the step `diff` to the new dataset.
-- `frontend/src/datamodel/inUseDiffs.js` — build per-line diff parts; keep
-  `stepIsSavePoint` recognition for the now-dataset-valued `diff`.
+- `deps/ymerflow-processing/.../filters/save_point.py` — in the new code, `diff` typed
+  `x-format: dataset` requiring the xyz-diff mime type (decision 5) instead of a
+  single-file `ManualEditUrl`.
+- **xyz-diff mime type** (decision 5 prerequisite) — introduce a distinct main mime
+  type for xyz diffs, separate from models and data, wherever dataset mime types are
+  assigned/declared (`dataset_utils.py` writers, the process output/mime plumbing, and
+  the frontend media-type constants in `inUseDiffs.js`). The construction endpoint sets
+  the edit dataset's `mime_type` to this type.
+- `frontend/src/ProcessContext.jsx` (`saveAllDiffs`) — partition edits by line, build
+  each line's diff against its part, upload them, build the parts map
+  (reuse/replace/revert + chaining), POST to the construction endpoint, set the step
+  `diff` to the new dataset.
+- `frontend/src/datamodel/inUseDiffs.js` — build per-line diff parts; `stepIsSavePoint`
+  keys on "the `diff` param is a dataset requiring the xyz-diff mime type"; branch the
+  single-file (old schema) vs parts-dataset (new schema) edit flow.
 - `frontend/src/datamodel/api.js` — client for the construction endpoint.
 - `CLAUDE.md` — the link-don't-copy review-invariant note pointing at §1/§2.
 

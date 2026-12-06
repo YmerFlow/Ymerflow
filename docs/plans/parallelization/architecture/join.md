@@ -27,7 +27,12 @@ partitioning is purely an inversion-compute detour; the canonical downstream
 shape is always by-flightline.
 
 Join is a **whole-survey process** — it reads all parts — so it is not
-fragmentable; it is an ordinary single-fragment process.
+fragmentable; it is an ordinary single-fragment process. It is nonetheless
+**memory-light and cheap**: it works cell-wise, so RAM is `O(cell size)` (a cell plus
+its overlap neighbours, never the whole survey resident) and CPU/time is
+`O(cell size × nrcells)` — linear in the survey, trivial next to the per-cell
+inversions (which are `O(N²)` in RAM and time, the reason the survey is gridded at
+all). One job pod suffices at any survey size.
 
 ## Blending overlapping (gridded) parts
 
@@ -37,23 +42,28 @@ cell (different lateral neighbours). Join reconciles those duplicates.
 
 ### Matching duplicates
 
-Duplicates are matched by **`sounding_id`** — the survey-global unique integer
-assigned once at full rate and carried forward unchanged through split and
-inversion. This is provided by the sounding-links feature (plan
-`docs/plans/sounding-links-and-downline-distance.md`, branch `plan/sounding-links`,
-PR YmerFlow/Ymerflow#137; decision 1 there). Join depends on that feature; it
-does not invent identity of its own.
+Duplicates are matched by **`(line_id, xdist)`** — flightline id + downline distance,
+a stable per-sounding key **already present in the data** and carried forward unchanged
+through split and inversion, so a sounding duplicated into several cells has an
+identical pair in each. **No external feature is required** (no survey-global
+`sounding_id`): the match is exact because split copies the rows verbatim; if `xdist`
+is not already present it is derived deterministically before split. Join invents no
+identity of its own.
 
-For each `sounding_id`, join gathers every cell's row for that sounding.
+For each `(line_id, xdist)`, join gathers every cell's row for that sounding.
 
 ### Always blend — there is no separate dedup
 
-Join **always** takes the weighted average across the contributing cells; it
-never tests for equality and has no notion of "data columns" vs "model columns".
-This is correct uniformly: a weighted average of equal values is that value (bar
-float rounding), so the raw measurement columns — identical across cells — come
-through unchanged, while the inverted model columns — differing between cells —
-are genuinely blended. No column-type metadata, no equality comparison.
+Join **always** takes the **log-linear weighted average** across the contributing
+cells — a **linear interpolation of the log of the values** (weighted mean of
+`log(value)`, exponentiated back), for data and models alike. It never tests for
+equality and has no notion of "data columns" vs "model columns". This is correct
+uniformly: a (log-)weighted average of equal values is that value (bar float
+rounding), so the raw measurement columns — identical across cells — come through
+unchanged, while the inverted model columns — differing between cells — are genuinely
+blended in log space (the right space for geophysical quantities that span orders of
+magnitude, e.g. resistivity/conductivity). No column-type metadata, no equality
+comparison.
 
 The one special case is **`NaN`**: a `NaN` contributor is excluded from the
 average and the weights renormalise over the remaining (non-`NaN`) contributors,
@@ -79,6 +89,7 @@ shared by cells in both axes it blends smoothly with no seams.
 
 ## Dependencies
 
-- The **sounding-links** feature for `sounding_id` (matching duplicates).
+- **`(line_id, xdist)`** present on each sounding and carried through unchanged (for
+  matching duplicates) — already in the data, **no external feature**.
 - The **grid-split** process for the recorded per-cell core bboxes (the blend
   geometry) — see its doc.

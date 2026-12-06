@@ -205,6 +205,36 @@ Status must live in the database, not in a mutable blob, for three reasons:
    progress" in a write-once store. The only thing storage should assert is
    completion.
 
+## Two state notions: live store status vs. frozen fragment state
+
+There are **two** distinct states, and conflating them is a bug (a later re-run would
+retroactively make an earlier failed version look successful, and orphan its failure
+logs):
+
+- **Store-entry status** (per content key): the **live/final** roll-up over the
+  entry's attempts, *evolving* — used **only to resolve a future version** (DONE →
+  link, RUNNING → attach, FAILED/absent → launch) and to back the CAS unique row. Once
+  any attempt succeeds it is DONE forever.
+- **`VersionFragment` state** (per version × part): the outcome of the **specific
+  attempt that version's fragment bound to**, **frozen** at that attempt's
+  terminalization — *this* is what you read when you look at an existing
+  `ProcessVersion`. It is never retroactively changed by a later version's attempts.
+
+A `VersionFragment` resolves to one of: **LAUNCH** (it creates an attempt — a run of
+this fragment inside a **Batch**/pod — and freezes its state from that attempt's
+outcome), **ATTACH** (it binds to an in-flight attempt another fragment launched and
+shares *that* attempt's outcome), or **LINK** (it binds to a prior DONE entry; state =
+DONE, no attempt). **Logs live on the Batch** (the pod); a `VersionFragment` reaches
+its logs via its bound attempt (`VersionFragment → attempt → Batch`).
+
+Worked attribution: ProcessVersion 1's fragment LAUNCHes Batch 1, which **fails** → PV1's
+fragment is **FAILED**, owning Batch 1's logs, **frozen**. ProcessVersion 2 (same key —
+resource requests aren't in it — but a bigger memory request) resolves the key (still
+FAILED at that moment) → LAUNCHes Batch 2 → **succeeds** → PV2's fragment DONE and the
+store entry now DONE. **PV1 is untouched**: its fragment stays FAILED with Batch 1's
+logs, because its state was frozen to the attempt *it* ran, not to the entry's live
+status. The entry being DONE only matters to a *future* version's reuse resolution.
+
 ## Relationship to the other docs
 
 - **Reuse** ([`reuse.md`](./reuse.md)) — the URL-identity foundation is unchanged;
@@ -282,17 +312,12 @@ single root fragment on the fly is functionally equivalent for correctness, but
 trades the one-time migration for a permanent compatibility branch against the
 no-fast-path rule; the stored backfill is recommended.)
 
-### In-flight versions at migration time
+### Migrate with no jobs running
 
-The migration changes how completion is detected (old: a storage scan of the
-dataset path; new: marker presence at the fragment's recorded location). A version
-whose Job is still running when the migration is applied is backfilled like any
-other — its batch inherits the live `k8s_job_name`, and its fragment's recorded
-location is the legacy dataset path the running pod is still writing to — so its
-completion is detected the old way, at the old path, undisturbed. The safe
-operational posture is nonetheless to apply the migration during a **quiet window**
-(no in-flight jobs) where feasible; where not, the in-place backfill above keeps
-running legacy jobs correct.
+The migration is applied in a **maintenance window with no running jobs** (drain
+first). Every backfilled version is then terminal, so there is no live-Job handoff to
+get right across the schema change. Migrating with jobs in flight is **not supported**
+— operators must quiesce the cluster before applying it.
 
 ### Migration hygiene
 

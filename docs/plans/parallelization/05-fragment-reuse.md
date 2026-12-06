@@ -160,22 +160,26 @@ takes its manifest contribution directly from the store entry it resolved to —
 in-flight entry reaches DONE. The merged `info.json` then lists store URLs for linked
 and attached parts transparently.
 
-### 7. Who links — and why no producer-side SDK helper is needed
+### 7. Who links — and why no shared SDK link helper is needed
 
-Reuse needs *unchanged parts to keep their URL*, but in the store model **no
-hand-written producer does this**:
-- **Process outputs** — reuse is **coordinator-driven** (§3). An unchanged fragment is
-  not re-run; the coordinator references its content-addressed store URL directly. A
-  process `run()` only ever writes its one part; it never decides "this part is
-  unchanged, link it". So fragmentable processes need no "emit prior URL" helper.
-- **Hand-constructed multi-part datasets** — the only one is the **manual edit**, and
-  [09](./09-manual-edits-as-parts.md) builds it **frontend-side via a
-  dataset-construction endpoint** taking a parts map of URLs: the frontend passes prior
-  URLs for untouched lines (link) and a new upload for the edited line, chaining each
-  edit dataset off the previous so edits accumulate. The "linking" is choosing URLs,
-  not a Python SDK call.
+Reuse needs *unchanged parts to keep their URL*. Linking is always just **referencing
+an existing URL in a manifest** — never byte I/O — so wherever it's wanted it's a
+trivial string copy, and **no shared SDK helper is warranted**:
+- **Fragmentable process outputs** — reuse is **coordinator-driven** (§3). An unchanged
+  fragment is not re-run; the coordinator references its content-addressed store URL
+  directly. A fragmentable `run()` only ever writes its one part; it never decides
+  "this part is unchanged, link it". So no "emit prior URL" helper.
+- **Whole-dataset processes that pass parts through** (e.g. `join`'s concat path, 06):
+  the process's own `run()` writes an `index.json` whose `parts` map **copies the
+  input's part URLs verbatim** — a plain string copy in that process, no helper,
+  no coordinator.
+- **Hand-constructed multi-part datasets** — the **manual edit**, which
+  [09](./09-manual-edits-as-parts.md) builds **frontend-side via a dataset-construction
+  endpoint** taking a parts map of URLs: the frontend passes prior URLs for untouched
+  lines (link) and a new upload for the edited line, chaining each edit dataset off the
+  previous so edits accumulate. The "linking" is choosing URLs.
 
-So the earlier-planned SDK `write_part_fragment` link helper and standalone
+So the earlier-planned shared SDK `write_part_fragment` link helper and standalone
 `apply_manual_edits.py` rework **drop out** of this plan.
 
 ### 8. CLAUDE.md invariant note (post-build task from the architecture)
