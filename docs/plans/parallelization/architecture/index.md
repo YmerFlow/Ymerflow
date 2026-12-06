@@ -74,7 +74,7 @@ producing a normal rooted dataset — today's behaviour, unchanged.
    entries in a **content-addressed store** keyed by code + params + input URLs,
    not owned by a version; a version is a **manifest** of keys; re-runs resolve
    each key to **link / attach / launch**; **FAILED is retryable**; the
-   `fragments/{hash}/{batch_id}/…` + `index.json` layout; why status lives in the
+   `fragments/{hash}/{batch_id}/…` + `info.json` layout; why status lives in the
    DB and not in a blob; and how existing processes/versions migrate (forward-only,
    metadata-only). Read this first — the two docs below are restated in its terms.
 2. [`version-fragments.md`](./version-fragments.md) — the execution model: the

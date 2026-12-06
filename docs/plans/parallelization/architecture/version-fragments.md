@@ -175,7 +175,7 @@ with the batch count capped by `P`.
 
 Within a pod, the runner processes its fragments in sequence: for each, it calls
 `run()`, and the fragment writes its own slice of the output (its part files into
-`fragments/{hash}/{batch_id}/` + its `index.json` marker, below). A fragment whose
+`fragments/{hash}/{batch_id}/` + its `info.json` marker, below). A fragment whose
 `run()` raises is logged (the traceback goes to the pod's logs — never swallowed)
 and **skipped**, and the pod continues to the next fragment; a skipped fragment
 simply writes no marker (see failure, below). Pod-level setup that is per-pod rather than per-fragment —
@@ -211,7 +211,7 @@ window and starve the rest.
 **The layout has two levels: the fragment store and the per-version dataset
 manifest.** A fragment's own bytes do **not** live under the version's dataset
 dir — they live in the content-addressed store at
-`fragments/{hash}/{batch_id}/…`, committed by a per-fragment `index.json` marker
+`fragments/{hash}/{batch_id}/…`, committed by a per-fragment `info.json` marker
 (the full layout, the batch-id attempt dirs, and the written-last-and-atomically
 commit discipline are specified in [`fragment-store.md`](./fragment-store.md)).
 The version's output dataset at
@@ -223,7 +223,7 @@ referenced rather than copied beneath it. A **rootless** dataset is the case whe
 no root fragment contributed, so the top-level `files` key is absent — nothing
 else differs.
 
-Each fragment contributes only its own slice of the manifest — its `index.json`
+Each fragment contributes only its own slice of the manifest — its `info.json`
 marker lists exactly:
 
 - root fragment → `{ "files": { … } }`
@@ -241,7 +241,7 @@ different pods never collide, whatever the batching — so batching never affect
 the on-disk result.
 
 The version's canonical `info.json` is assembled by a **generic, process-agnostic
-merge** of its fragments' `index.json` markers: **take the first marker as the
+merge** of its fragments' `info.json` markers: **take the first marker as the
 metadata base** (its `id`, `mime_type`, `dataset_name` — written by the process,
 and the same across one output's fragments) and **union the `parts` (and `files`)
 maps from all markers**. Part keys are distinct by construction (one fragment per
@@ -260,12 +260,14 @@ Resolved details (flag in review if any is wrong):
   no on-disk skeleton file. (Reuse does not depend on the dataset `id`: downstream
   keys on the per-part file URLs via fan-out narrowing, which are content-addressed
   and stable even if the `id` is freshly minted per run.)
-- **Marker location.** Each fragment's `index.json` marker lives at its
-  key-derived store path `fragments/{hash}/index.json`, listing the URLs of the
-  data files it wrote under `fragments/{hash}/{batch_id}/` (see
-  [`fragment-store.md`](./fragment-store.md)). The merger reads the markers of the
-  version's referenced fragments and writes the merged result to the version's
-  `datasets/{dataset_id}/info.json`.
+- **Marker location.** Each fragment's marker is an `info.json` at its key-derived
+  store path `fragments/{hash}/info.json`, listing the URLs of the data files it
+  wrote under `fragments/{hash}/{batch_id}/` (see
+  [`fragment-store.md`](./fragment-store.md)). It shares the dataset manifest's
+  name and schema — a fragment marker is a one-part slice of the same
+  `{ files, parts }` manifest — and is distinguished by **path**, not name. The
+  merger reads the markers of the version's referenced fragments and writes the
+  merged result to the version's `datasets/{dataset_id}/info.json`.
 - **Linked / attached fragments.** A linked or attached fragment runs no pod of
   its own in this version, so the coordinator takes its contribution directly from
   the store entry it resolved to — whose marker already points at that entry's
@@ -286,7 +288,7 @@ terminal state, and then **frozen** — it is *not* a live view of the shared st
 entry (see [`fragment-store.md`](./fragment-store.md), "Two state notions"). For the
 bound attempt:
 
-- its `index.json` marker is present → fragment **DONE**;
+- its `info.json` marker is present → fragment **DONE**;
 - its marker is absent → fragment **FAILED**.
 
 Freezing is what keeps an *existing* version honest: a later version that re-runs the

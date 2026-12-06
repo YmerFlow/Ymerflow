@@ -130,14 +130,14 @@ A fragment's input and outputs live under a path derived from its key:
         task.json             the hashed input (spec doc) — hash(task.json) == {hash}
         {batch_id}/           one dir per attempt — that attempt's data files
             <part files…>
-        index.json            the commit marker: written once, by the winner
+        info.json             the commit marker: written once, by the winner
 
 - **`task.json` is the hashed input** — the canonical per-fragment spec doc from which
   `{hash}` was computed (so `hash(task.json) == {hash}`, a cheap integrity check and
   the answer to "why did this key match?"). The coordinator writes it at launch; it is
   immutable and content-addressed, so a concurrent second attempt writes byte-identical
   bytes (overwrite is a no-op — no CAS needed). The URLs it contains are the auth-free
-  `/files/...` URLs, so it holds no secrets. Together with `index.json` this makes the
+  `/files/...` URLs, so it holds no secrets. Together with `info.json` this makes the
   store **self-describing on disk**: input *and* output at a key-derived path.
 - **Attempts are keyed by batch id** — the UUID the coordinator already mints per
   Kubernetes Job — **not a sequential counter**. A fresh attempt gets a fresh
@@ -145,8 +145,8 @@ A fragment's input and outputs live under a path derived from its key:
   leave unreferenced data under the same `fragments/{hash}/`, harmless litter
   (there is no per-version deletion; whole-project deletion sweeps everything
   together — [`reuse.md`](./reuse.md)).
-- **`index.json` is the stable commit marker.** It lives at the key-derived path
-  `fragments/{hash}/index.json`, so the finished output is found by a **single GET
+- **`info.json` is the stable commit marker.** It lives at the key-derived path
+  `fragments/{hash}/info.json`, so the finished output is found by a **single GET
   of a known path — never by enumerating attempts**. It is written **last and
   atomically**, by the **winning attempt only**, after that attempt's data files
   are durably written, and it lists those files' URLs (which embed the winning
@@ -154,10 +154,15 @@ A fragment's input and outputs live under a path derived from its key:
   drop it, never leave a premature one. Because a DONE fragment never re-runs, it
   is written exactly once and never overwritten.
 
-`index.json` is the per-**fragment** marker. It is distinct from the
-per-**dataset** `info.json` manifest, which the backend produces by the recursive
+Both files are named `info.json` and share one schema (a `{ files, parts }`
+manifest); they are distinguished by **path and role**, not name. The
+per-**fragment** `info.json` at `fragments/{hash}/info.json` is the fragment's
+commit marker; the per-**dataset** `info.json` at the version's
+`datasets/{dataset_id}/` is the manifest the backend produces by the recursive
 merge of the fragments' markers (see [`version-fragments.md`](./version-fragments.md),
 "Output layout and assembly") and which lists the links into the fragment store.
+The merge is a trivial JSON union precisely because a fragment marker is a
+one-part slice of the same manifest schema.
 
 ### Why not move-at-commit, and why not symlinks
 
@@ -167,7 +172,7 @@ S3/MinIO** — an object store with neither an atomic rename nor a link primitiv
 - **Move-at-commit** (write to a temp dir, move into a canonical dir on success)
   would, on an object store, be a server-side `CopyObject` — an
   **O(output-bytes) duplication**, paid on *every* commit including the common
-  first-try success — to buy only cosmetic canonical paths. The tiny `index.json`
+  first-try success — to buy only cosmetic canonical paths. The tiny `info.json`
   marker already provides the atomic commit; the heavy bytes never need to move.
   (On a POSIX filesystem, where rename is atomic and free, move-at-commit would be
   the obvious choice — but that is not our backend.)
@@ -183,7 +188,7 @@ S3/MinIO** — an object store with neither an atomic rename nor a link primitiv
 The store splits **durable fact** from **live status**:
 
 - **In storage** — the immutable facts: the **input** (`task.json`, written at
-  launch) and, on success, the **output** (`index.json` present ⟺ *this fragment is
+  launch) and, on success, the **output** (`info.json` present ⟺ *this fragment is
   DONE and here are its output URLs*). Together they make the store self-describing
   from blob storage alone.
 - **In the backend database** — everything mutable or live: whether a key is
@@ -292,8 +297,10 @@ Recording the output *location* on the fragment (rather than assuming a scheme) 
 what lets legacy fragments at `processes/.../datasets/` and new fragments at
 `fragments/{hash}/` coexist under **one read path**: state derivation and output
 discovery ask "is this fragment's marker present at its recorded location,"
-heterogeneous path notwithstanding. Legacy fragments keep the old `info.json`;
-new fragments use `index.json`.
+heterogeneous path notwithstanding. The marker filename is the **same**
+(`info.json`) for legacy and new fragments alike — only the *location* differs,
+which is exactly why recording the location rather than assuming a scheme
+suffices.
 
 Giving legacy fragments **no content key** is deliberate. Even if a key were
 computed, a *fragmentable* re-run fans out per flightline, so its per-line keys
