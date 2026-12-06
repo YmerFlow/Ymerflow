@@ -1,4 +1,5 @@
-from sqlalchemy import Column, String, DateTime, JSON, Integer, ForeignKey, Enum, Index, UniqueConstraint, Text, select, Table, Float
+from sqlalchemy import Column, String, DateTime, JSON, Integer, ForeignKey, Enum, Index, UniqueConstraint, Text, select, update, Table, Float
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import relationship, selectinload
 from datetime import datetime, timedelta
@@ -86,26 +87,66 @@ def _narrow_params(obj, manifests: dict, slug: str):
     return obj
 
 
-def _merge_fragment_json(a, b, path: str = ""):
-    """Recursively merge marker `b` into `a`, erroring on a conflicting leaf.
 
-    Dicts union key-by-key (so `files`/`parts` maps accumulate across fragments);
-    a key present in both recurses. The metadata scalars (`id`, `mime_type`,
-    `dataset_name`) are identical across one output's fragments and so merge by
-    equality. Part keys are distinct by construction, so the `parts` union never
-    collides — a duplicate leaf with DIFFERENT values is a bug and is raised as a
-    HARD ERROR, never silently resolved (plan 03 validation #6).
+def _canonical_task_doc(process_type: str, env_pin: str, narrowed_params) -> dict:
+    """The per-fragment process-spec document whose hash is the fragment's content key.
+
+    It folds in exactly the determinants of a fragment's output (fragment-store.md "The
+    fragment key"):
+
+    - ``process_type`` and ``environment`` — the code. ``env_pin`` is the environment's
+      immutable image reference (``docker_image``): a new build ⇒ a new image ⇒ a new
+      key, so a bug-fix re-run with unchanged inputs re-keys rather than serving a stale
+      result.
+    - ``parameters`` — the NARROWED params: the version-level non-fragment params
+      (scalars/config — a common prefix across the version's fragments, so changing one
+      re-keys every fragment) plus this fragment's input part URL(s). Because files are
+      referenced by content-addressed URL (write-once ⇒ same URL ⟺ same bytes), hashing
+      the params captures input-content identity for free; an absent/empty part narrows to
+      ``null``, so present-vs-absent is a change.
+
+    Resource requests (cpu/memory/parallelism/deadline) are DELIBERATELY ABSENT — they are
+    not part of this document (they live on ProcessVersion.resource_requests), so
+    "re-run with more memory" resolves to the SAME key and retries in place (§4).
     """
-    if isinstance(a, dict) and isinstance(b, dict):
-        out = dict(a)
-        for k, v in b.items():
-            out[k] = _merge_fragment_json(out[k], v, f"{path}.{k}") if k in out else v
-        return out
-    if a == b:
-        return a
-    raise ValueError(
-        f"Conflicting values while merging fragment markers at '{path or '<root>'}': "
-        f"{a!r} != {b!r}")
+    return {"process_type": process_type, "environment": env_pin, "parameters": narrowed_params}
+
+
+def _canonical_task_json(process_type: str, env_pin: str, narrowed_params) -> str:
+    """The canonical serialization of the per-fragment spec document (sorted keys, no
+    insignificant whitespace, UTF-8). These exact bytes are both hashed into the content
+    key AND written to ``fragments/{hash}/task.json``, so ``hash(task.json) == {hash}``.
+    """
+    import json as _json
+    doc = _canonical_task_doc(process_type, env_pin, narrowed_params)
+    return _json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _content_key(process_type: str, env_pin: str, narrowed_params) -> str:
+    """The content key: SHA-256 hex of the canonical per-fragment spec document.
+
+    Canonical serialization so logically-equal specs hash equal (fragment-store.md "The
+    fragment key").
+    """
+    import hashlib
+    canonical = _canonical_task_json(process_type, env_pin, narrowed_params)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# Namespace for deterministic (uuid5) version-output dataset ids assembled from the store. An
+# output dataset is version-specific (its row's PK + process_version_id FK must be unique per
+# version) but its parts link a mix of this-version and prior-version (linked) fragment URLs. The
+# backend mints the id itself at assembly — deterministically from (process_id, version, output
+# name) so a re-triggered assembly (e.g. when an attached entry finally reaches DONE) is idempotent
+# — rather than trusting the per-fragment markers' own (originating-version-specific) ids, which
+# would otherwise collide across versions when merged. A real generated namespace UUID (CLAUDE.md
+# rule 10), used exactly like uuid.NAMESPACE_DNS.
+_STORE_DATASET_NS = uuid.UUID("6e6a7850-40a5-4777-818b-0f33c0de5567")
+
+
+def _backend_dataset_id(process_id: str, version, output_name: str) -> str:
+    """The deterministic, version-specific output-dataset id the backend assigns at assembly."""
+    return str(uuid.uuid5(_STORE_DATASET_NS, f"{process_id}/{version}/{output_name}"))
 
 
 class ProcessState(str, enum.Enum):
@@ -594,18 +635,32 @@ class ProcessVersion(Base):
             return ProcessState.STARTING
         return ProcessState.QUEUED
 
-    async def record_state(self, db: AsyncSession, new_state: ProcessState, project_id: str = None):
+    async def record_state(self, db: AsyncSession, new_state: ProcessState, project_id: str = None,
+                           batch_id: str = None):
         """Orchestration entry point: set this version's fragment(s) to `new_state`, then roll up.
 
-        In this plan a version has exactly one (root) fragment, so this sets that fragment's state
-        and recomputes the version state through update_state (the single writer of state). It is a
-        near drop-in for the old `update_state(db, new_state, project_id)` — fragments are now the
-        source of truth and the version state is derived from them.
+        `batch_id` scopes WHICH fragments move (subplan 05):
+
+        - `batch_id` given — set only the fragments bound to THAT batch. A batch monitor's live
+          transitions (STARTING/RUNNING, and pre-pod FAILED) must use this: a version now holds
+          fragments from many sources (this batch's LAUNCHED fragments, plus LINKED fragments
+          already DONE at resolution with no batch, plus ATTACHED fragments bound to a DIFFERENT
+          batch), and one batch's transition must never clobber the others — a blanket set would
+          knock linked-DONE fragments back to RUNNING, and with no batch to re-complete them the
+          version would hang RUNNING forever.
+        - `batch_id` None — set ALL of the version's fragments. Used only for version-LEVEL outcomes
+          that legitimately apply to everything: a pre-launch failure (balance/env/storage error, no
+          batch exists yet) or the degenerate whole-dataset DONE/FAILED. With a single batch holding
+          every fragment, batch-scoped and version-scoped are identical, so the non-fanout path is
+          byte-identical to before.
+
+        The version state is then re-derived from ALL fragments by update_state (the single writer),
+        regardless of scope — so linked-DONE + launched-RUNNING ⇒ RUNNING, all DONE ⇒ DONE, etc.
         """
-        result = await db.execute(
-            select(VersionFragment).where(VersionFragment.process_version_id == self.id)
-        )
-        fragments = result.scalars().all()
+        stmt = select(VersionFragment).where(VersionFragment.process_version_id == self.id)
+        if batch_id is not None:
+            stmt = stmt.where(VersionFragment.batch_id == batch_id)
+        fragments = (await db.execute(stmt)).scalars().all()
         for fragment in fragments:
             fragment.state = new_state
         await self.update_state(db, project_id)
@@ -723,7 +778,9 @@ class ProcessVersion(Base):
                 if not batch.k8s_job_name:
                     logger.error(f"No K8s job name found for batch {batch_id} - cannot monitor")
                     await process_version.add_log_entry(db, "ERROR: No K8s job was created for this process")
-                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+                    # Batch-scoped: fail only this batch's fragments (subplan 05).
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id,
+                                                       batch_id=batch.id)
                     return
 
                 job_name = batch.k8s_job_name
@@ -972,6 +1029,96 @@ class ProcessVersion(Base):
                     logger.info(f"Reaping terminal-but-live job {batch.k8s_job_name} (batch {batch.id})")
                     await ProcessVersion._reap_job(kc, batch.k8s_job_name, logger)
 
+        # --- Sweep stranded RUNNING fragment_store entries (subplan 05) ---
+        await ProcessVersion._sweep_stranded_store_entries(stale_before)
+
+    @staticmethod
+    async def _sweep_stranded_store_entries(stale_before):
+        """Fail fragment_store entries stuck RUNNING with no live attempt behind them.
+
+        A key resolves to ATTACH while its entry is RUNNING, so a RUNNING entry whose attempt
+        actually died (backend crashed after claiming the key but before/within its batch) would
+        otherwise strand every future version attaching to that key — forever. There is no
+        self-healing for it the way a terminal batch heals its own keys via _terminalize_batch, so
+        this sweep closes the gap: RUNNING → FAILED (retryable; a later re-run recomputes) when no
+        attempt can still produce it. Conservative — never touches an entry whose attempt may still
+        be in flight:
+
+        - batch_id NULL (claimed, never bound to a batch — crash before batching): FAIL iff stale
+          (older than the monitor-stale window), so the brief in-run_task claim→bind window is safe.
+        - batch gone (reaped/deleted) with the entry still RUNNING: FAIL.
+        - owning version TERMINAL but entry still RUNNING (terminalize crashed mid-way): consult the
+          store marker — present ⟹ DONE (recover), absent ⟹ FAILED.
+        - owning version NON-terminal: leave it (the attempt is still live; its completion heals it).
+        """
+        import logging
+        import fsspec
+        from backend.database import async_session_maker
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+        logger = logging.getLogger(__name__)
+
+        async with async_session_maker() as db:
+            running = (await db.execute(select(FragmentStore).where(
+                FragmentStore.status == ProcessState.RUNNING))).scalars().all()
+            if not running:
+                return
+
+            # Cache (storage_base, fs) per project for the marker-presence checks.
+            fs_cache = {}
+
+            async def _fs_for(project_id):
+                if project_id not in fs_cache:
+                    sb = await get_storage_base_url(db, project_id)
+                    opts = await get_fsspec_storage_options(db, project_id)
+                    fs_cache[project_id] = (sb, fsspec.filesystem(sb.split('://')[0], **opts))
+                return fs_cache[project_id]
+
+            # Resolve each entry's owning batch → version → process up front (before any storage IO).
+            plan = []  # (entry, verdict) where verdict in {"fail", "check", "skip"} (+ project for check)
+            for entry in running:
+                if entry.batch_id is None:
+                    plan.append((entry, "fail" if (entry.updated_at and entry.updated_at < stale_before) else "skip", None))
+                    continue
+                batch = (await db.execute(select(Batch).where(Batch.id == entry.batch_id))).scalar_one_or_none()
+                if batch is None:
+                    plan.append((entry, "fail", None))
+                    continue
+                pv = (await db.execute(select(ProcessVersion).where(
+                    ProcessVersion.id == batch.process_version_id))).scalar_one_or_none()
+                if pv is None or pv.state not in (ProcessState.DONE, ProcessState.FAILED):
+                    plan.append((entry, "skip", None))
+                    continue
+                proc = (await db.execute(select(Process).where(Process.id == pv.process_id))).scalar_one_or_none()
+                plan.append((entry, "check", proc.project_id if proc else None))
+
+            await db.commit()  # free the pooled connection before the synchronous storage checks
+
+            changed = 0
+            for entry, verdict, project_id in plan:
+                if verdict == "skip":
+                    continue
+                if verdict == "fail":
+                    entry.status = ProcessState.FAILED
+                    entry.updated_at = datetime.utcnow()
+                    changed += 1
+                    continue
+                # verdict == "check": owning version terminal but entry still RUNNING.
+                present = False
+                if project_id is not None:
+                    sb, fs = await _fs_for(project_id)
+                    marker = f"{sb}/{ProcessVersion._store_output_location(entry.content_key)}/info.json"
+                    present = fs.exists(marker.split('://', 1)[1])
+                if present:
+                    entry.status = ProcessState.DONE
+                    entry.output_location = ProcessVersion._store_output_location(entry.content_key)
+                else:
+                    entry.status = ProcessState.FAILED
+                entry.updated_at = datetime.utcnow()
+                changed += 1
+            if changed:
+                await db.commit()
+                logger.info(f"Store sweep: resolved {changed} stranded RUNNING fragment_store entry(ies)")
+
     @staticmethod
     async def _completion_marker_present(db: AsyncSession, process: "Process", version: int) -> bool:
         """Does the durable version-level completion marker exist in storage?
@@ -1019,7 +1166,9 @@ class ProcessVersion(Base):
             logger.warning(f"Job {job_name} TTL-reaped with no completion marker → FAILED")
             await process_version.add_log_entry(
                 db, "Job was cleaned up by Kubernetes TTL controller (no completion marker found)")
-            await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+            # Batch-scoped: fail only this batch's fragments (subplan 05).
+            await process_version.record_state(db, ProcessState.FAILED, process.project_id,
+                                               batch_id=batch.id)
 
     @staticmethod
     async def _reap_job(k8s_client, job_name: str, logger):
@@ -1092,7 +1241,10 @@ class ProcessVersion(Base):
                     logger.info(f"Retrieving container logs for failed pod {pod_name}")
                     await log_manager._retrieve_historical_logs(batch, pod_name, db)
 
-                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+                    # Batch-scoped: fail only THIS batch's fragments — never clobber linked-DONE or
+                    # another batch's attached fragments (subplan 05).
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id,
+                                                       batch_id=batch.id)
                     # Terminal state set with the Job likely still present → reap it inline to free
                     # the pod + Kueue Workload immediately (the pod has already failed, backoff_limit=0).
                     await ProcessVersion._reap_job(k8s_client, job_name, logger)
@@ -1105,11 +1257,14 @@ class ProcessVersion(Base):
                 if process_version.state == ProcessState.QUEUED:
                     if not batch.started_at:
                         batch.started_at = datetime.utcnow()
-                    await process_version.record_state(db, ProcessState.STARTING, process.project_id)
+                    # Batch-scoped: move only this batch's fragments (linked/attached untouched).
+                    await process_version.record_state(db, ProcessState.STARTING, process.project_id,
+                                                       batch_id=batch.id)
 
                 # Check if container is running
                 if await k8s_client.is_pod_container_running(pod_name):
-                    await process_version.record_state(db, ProcessState.RUNNING, process.project_id)
+                    await process_version.record_state(db, ProcessState.RUNNING, process.project_id,
+                                                       batch_id=batch.id)
                     await process_version.add_log_entry(db, f"Pod {pod_name} started")
                     return pod_name
             else:
@@ -1122,7 +1277,9 @@ class ProcessVersion(Base):
                     # Retrieve job events
                     await log_manager._retrieve_job_events(batch, db)
 
-                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+                    # Batch-scoped: fail only this batch's fragments (subplan 05).
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id,
+                                                       batch_id=batch.id)
                     # Reap the failed Job inline (frees its Kueue Workload immediately).
                     await ProcessVersion._reap_job(k8s_client, job_name, logger)
                     return None
@@ -1197,23 +1354,44 @@ class ProcessVersion(Base):
         fragments = batch.fragments  # eagerly loaded by monitor_job (selectinload(Batch.fragments))
 
         if ProcessVersion._is_fanout(fragments):
-            # Fan-out: fragment state is derived from each fragment's commit marker
-            # (NOT the pod exit code — one failing fragment must not condemn its
-            # batch-mates), the DONE fragments' markers are merged into each output's
-            # info.json, and the version state is then rolled up from its fragments.
-            # Run on both pod outcomes: a deadline/OOM that killed the pod after some
-            # fragments finished still leaves those DONE (markers present) and the
-            # rest FAILED (markers absent).
+            # Fan-out (subplan 05): each fragment's state is derived from its content key's commit
+            # marker (`fragments/{hash}/info.json` present ⟺ DONE — NOT the pod exit code, so one
+            # failing fragment never condemns its batch-mates), and the store entries are rolled up.
+            # A batch's fragments span versions: its own LAUNCHED fragments plus any ATTACHED
+            # fragments other versions bound to it — so every touched version is assembled + rolled
+            # up here, which is how an attached version's wait is fulfilled when the shared batch
+            # finishes. Runs on both pod outcomes: a deadline/OOM that killed the pod after some
+            # fragments finished still leaves those DONE (markers present) and the rest FAILED.
+            from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+            import fsspec
+            storage_base = await get_storage_base_url(db, process.project_id)
+            storage_options = await get_fsspec_storage_options(db, process.project_id)
+            fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
+            await db.commit()  # free the pooled connection before synchronous storage IO
+
             await process_version.add_log_entry(db, f"Pod finished in {runtime_seconds:.1f}s; "
-                                                    f"assembling {len(fragments)} fragment(s)")
-            if not process_version.datasets:
+                                                    f"terminalizing {len(fragments)} fragment(s)")
+            affected = await ProcessVersion._terminalize_batch(
+                db, batch, fs, storage_base, process, process_version)
+
+            # Assemble + roll up every version touched by this batch (the launching version and any
+            # versions that attached to it). project_id is shared — links only exist within a project.
+            for vid in (affected or {process_version.id}):
+                stmt = select(ProcessVersion).options(
+                    selectinload(ProcessVersion.datasets),
+                    selectinload(ProcessVersion.process),
+                ).where(ProcessVersion.id == vid)
+                pv = (await db.execute(stmt)).scalar_one_or_none()
+                if pv is None:
+                    continue
+                proc = pv.process or process
                 try:
-                    await process_version._assemble_fragments(db, process, fragments)
+                    await pv._assemble_version_from_store(db, proc, fs, storage_base)
                 except Exception as e:
-                    logger.warning(f"Could not assemble fragments (may already exist): {e}")
-            await process_version.update_state(db, process.project_id)
-            logger.info(f"🧩 Fan-out version assembled: {process_version.process_id} "
-                        f"v{process_version.version} → {process_version.state}")
+                    logger.warning(f"Could not assemble v{pv.version} from store "
+                                   f"(may be deferred/partial): {e}")
+                await pv.update_state(db, proc.project_id)
+                logger.info(f"🧩 Fan-out version rolled up: {pv.process_id} v{pv.version} → {pv.state}")
 
         elif status == "succeeded":
             await process_version.add_log_entry(db, f"Process completed in {runtime_seconds:.1f}s")
@@ -1391,29 +1569,81 @@ class ProcessVersion(Base):
                         fragment.batch_id = batch.id
                     batch_specs = [(batch, process_version.parameters)]
                 else:
-                    # Fan-out: replace the placeholder root fragment(s) with one fragment per part,
-                    # each bound to its assigned batch, and build each batch's ordered list of
-                    # {part_path, parameters}.
+                    # Fan-out + content-addressed store resolution (subplan 05). Replace the
+                    # placeholder root fragment(s), then resolve each fragment's content key against
+                    # the fragment_store: DONE → LINK (reference the stored output, run nothing),
+                    # RUNNING → ATTACH (bind to the in-flight entry's batch, run nothing),
+                    # FAILED/absent → LAUNCH (joins the launchable set). Only the launchable set is
+                    # batched; linked/attached fragments are in NO batch of this version.
                     for fragment in list(process_version.fragments):
                         await db.delete(fragment)
-                    n_runnable = len(fanout)
-                    n_batches = min(parallelism, n_runnable)
+                    await db.commit()
+
+                    env_pin = environment.docker_image
+                    resolution = await process_version._resolve_against_store(
+                        db, process, process_version.type, env_pin, fanout)
+                    launch = [r for r in resolution if r["decision"] == "launch"]
+                    linked = [r for r in resolution if r["decision"] == "link"]
+                    attached = [r for r in resolution if r["decision"] == "attach"]
+
+                    n_runnable = len(launch)
+                    n_batches = min(parallelism, n_runnable) if n_runnable else 0
                     batches = [_new_batch(i) for i in range(n_batches)]
                     launch_lists = [[] for _ in range(n_batches)]
-                    for i, (part_path, narrowed) in enumerate(fanout):
+                    for i, r in enumerate(launch):
                         b = batches[i % n_batches]
+                        # Point the (already-claimed RUNNING) store entry at the batch computing it.
+                        r_store = (await db.execute(select(FragmentStore).where(
+                            FragmentStore.content_key == r["key"]))).scalar_one()
+                        r_store.batch_id = b.id
                         db.add(VersionFragment(
                             process_version_id=process_version.id,
-                            part_path=part_path,
+                            part_path=r["part_path"],
                             state=ProcessState.QUEUED,
                             batch_id=b.id,
+                            content_key=r["key"],
+                            output_location=process_version._store_output_location(r["key"]),
                         ))
-                        launch_lists[i % n_batches].append({"part_path": part_path, "parameters": narrowed})
+                        # The pod learns its {hash} here (storage_context carries it; the runner
+                        # writes the fragments/{hash}/info.json commit marker at that key).
+                        launch_lists[i % n_batches].append(
+                            {"part_path": r["part_path"], "parameters": r["narrowed"],
+                             "fragment_hash": r["key"]})
+                    # Linked: already DONE (a prior run's output), no batch of this version.
+                    for r in linked:
+                        db.add(VersionFragment(
+                            process_version_id=process_version.id,
+                            part_path=r["part_path"],
+                            state=ProcessState.DONE,
+                            batch_id=None,
+                            content_key=r["key"],
+                            output_location=r["store_output_location"],
+                        ))
+                    # Attached: bind to the in-flight entry's batch (another version is computing it);
+                    # non-terminal until that batch terminalizes this key (then frozen to its outcome).
+                    for r in attached:
+                        db.add(VersionFragment(
+                            process_version_id=process_version.id,
+                            part_path=r["part_path"],
+                            state=ProcessState.QUEUED,
+                            batch_id=r["store_batch_id"],
+                            content_key=r["key"],
+                            output_location=r["store_output_location"],
+                        ))
                     batch_specs = list(zip(batches, launch_lists))
                     await process_version.add_log_entry(
-                        db, f"Fanned out into {n_runnable} fragment(s) across {n_batches} batch(es) "
-                            f"(parallelism={parallelism}): {', '.join(pp for pp, _ in fanout)}")
+                        db, f"Resolved {len(resolution)} fragment(s) against the store: "
+                            f"{len(launch)} launch, {len(linked)} link, {len(attached)} attach "
+                            f"(parallelism={parallelism})")
                 await db.commit()
+
+                # Fan-out with NOTHING to launch (everything linked and/or attached): no pod runs or
+                # is monitored. Linked fragments are already DONE; attached ones wait for the batch
+                # they bound to (its completion terminalizes them and re-triggers this version's
+                # assembly). Assemble now iff all fragments are already terminal, else just roll up.
+                if fanout is not None and not batch_specs:
+                    await process_version._finalize_no_launch(db, process)
+                    return
 
                 # --- Ensure storage credentials are ready before job launch ---
                 from backend.services.storage_credentials import ensure_ready, get_strategy
@@ -1637,123 +1867,287 @@ class ProcessVersion(Base):
         return [(f"parts/{slug}", _narrow_params(params, manifests, slug))
                 for slug in sorted(part_names)]
 
-    async def _assemble_fragments(self, db: AsyncSession, process: "Process", fragments):
-        """Derive each fragment's state from its commit marker and assemble outputs.
+    @staticmethod
+    def _store_output_location(content_key: str) -> str:
+        """The key-derived store prefix (relative to storage_base): ``fragments/{hash}``.
 
-        Once the batch pod is terminal, a fragment is DONE iff its commit marker
-        (`processes/{id}/{version}/fragments/{slug}.json`, written last+atomically by
-        the runner) is present, else FAILED — sound because of that commit discipline.
-        Then, for each output dataset dir, the DONE fragments' per-part `index.json`
-        markers are merged (generic, process-agnostic: scalars by equality, `files`/
-        `parts` maps unioned, conflicting leaf → hard error) into the canonical
-        `info.json`, and a Dataset row is created. A rootless dataset is just the case
-        where no root marker contributed, so the top-level `files` map is absent/empty.
-        This replaces `_create_outputs` for a fanned-out version. Sets fragment states
-        in the DB; the caller rolls the version state up via update_state.
+        The DONE marker lives at ``{this}/info.json`` and the hashed input at
+        ``{this}/task.json`` — a finished fragment is found by one GET of the former.
         """
-        from backend.models import Dataset
-        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+        return f"fragments/{content_key}"
+
+    async def _resolve_against_store(self, db: AsyncSession, process: "Process",
+                                     process_type: str, env_pin: str, fanout):
+        """Resolve each fanned-out fragment against the fragment_store → link / attach / launch.
+
+        `fanout` is the list of (part_path, narrowed_params) from `_fanout_fragments`. For each,
+        compute the content key and resolve it against the store, using the key's UNIQUE (primary
+        key) constraint as the compare-and-swap — NO locking (decision 4):
+
+        - DONE   → **link** (reference the stored output; run nothing).
+        - RUNNING → **attach** (bind to the in-flight entry; run nothing).
+        - FAILED → **launch**, claimed by a conditional FAILED→RUNNING update (retry in place).
+        - absent → **launch**, claimed by inserting a fresh RUNNING row; a same-instant double
+          insert loses the PK race (IntegrityError) and is re-read → link/attach.
+
+        Each claim is committed immediately so the row is visible to a concurrent coordinator and
+        the PK arbitrates. Returns a list of per-fragment dicts
+        {part_path, narrowed, key, decision[, store_output_location, store_batch_id]}. task.json is
+        written (idempotently) for every launched key before returning.
+        """
+        results = []
+        launched_keys = []
+        for part_path, narrowed in fanout:
+            key = _content_key(process_type, env_pin, narrowed)
+            row = (await db.execute(
+                select(FragmentStore).where(FragmentStore.content_key == key))).scalar_one_or_none()
+            decision = None
+            if row is None:
+                try:
+                    db.add(FragmentStore(
+                        content_key=key, status=ProcessState.RUNNING, batch_id=None,
+                        output_location=self._store_output_location(key)))
+                    await db.commit()
+                    decision = "launch"
+                except IntegrityError:
+                    # Lost the insert race — another coordinator claimed this key this instant.
+                    await db.rollback()
+                    row = (await db.execute(
+                        select(FragmentStore).where(FragmentStore.content_key == key))).scalar_one_or_none()
+            if decision is None and row is not None:
+                if row.status == ProcessState.DONE:
+                    decision = "link"
+                elif row.status == ProcessState.FAILED:
+                    res = await db.execute(
+                        update(FragmentStore)
+                        .where(FragmentStore.content_key == key,
+                               FragmentStore.status == ProcessState.FAILED)
+                        .values(status=ProcessState.RUNNING, batch_id=None,
+                                updated_at=datetime.utcnow()))
+                    await db.commit()
+                    if res.rowcount == 1:
+                        decision = "launch"
+                    else:
+                        row = (await db.execute(select(FragmentStore).where(
+                            FragmentStore.content_key == key))).scalar_one_or_none()
+                        decision = "link" if (row and row.status == ProcessState.DONE) else "attach"
+                else:  # RUNNING
+                    decision = "attach"
+            r = {"part_path": part_path, "narrowed": narrowed, "key": key, "decision": decision}
+            if decision in ("link", "attach"):
+                # Re-read to capture the entry's current output_location / owning batch.
+                row = (await db.execute(select(FragmentStore).where(
+                    FragmentStore.content_key == key))).scalar_one()
+                r["store_output_location"] = row.output_location
+                r["store_batch_id"] = row.batch_id
+            else:
+                launched_keys.append((key, narrowed))
+            results.append(r)
+
+        # Write task.json for every launched key (idempotent: content-addressed, a concurrent
+        # attempt writes byte-identical bytes; holds only auth-free storage URLs, no secrets).
+        if launched_keys:
+            await self._write_task_jsons(db, process, process_type, env_pin, launched_keys)
+        return results
+
+    async def _write_task_jsons(self, db: AsyncSession, process: "Process",
+                                process_type: str, env_pin: str, launched_keys):
+        """Write ``fragments/{hash}/task.json`` for each launched key (hash(task.json) == hash)."""
         import fsspec
-        import json as _json
-        import logging
-
-        logger = logging.getLogger(__name__)
-
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
         storage_base = await get_storage_base_url(db, process.project_id)
         storage_options = await get_fsspec_storage_options(db, process.project_id)
         fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
-        await db.commit()  # free the pooled connection before the synchronous storage IO
+        await db.commit()  # free the pooled connection before synchronous storage IO
+        for key, narrowed in launched_keys:
+            canonical = _canonical_task_json(process_type, env_pin, narrowed)
+            path = f"{storage_base}/{self._store_output_location(key)}/task.json".split('://', 1)[1]
+            with fs.open(path, 'w') as f:
+                f.write(canonical)
 
-        # 1. Per-fragment state from commit-marker presence — for THIS batch's fragments only.
-        #    (Each batch's monitor calls this when its own pod terminates; it derives only its own
-        #    fragments, leaving sibling batches' fragments at their current non-terminal state.)
-        n_done = 0
-        for fragment in fragments:
-            pp = fragment.part_path
-            slug = pp.split("/", 1)[1] if "/" in pp else pp
-            marker = f"{storage_base}/processes/{process.id}/{self.version}/fragments/{slug}.json"
-            present = fs.exists(marker.split('://', 1)[1])
-            fragment.state = ProcessState.DONE if present else ProcessState.FAILED
-            db.add(fragment)
-            if present:
-                n_done += 1
-        await db.commit()
-        logger.info(f"Batch fragment states derived: {n_done}/{len(fragments)} DONE")
+    async def _finalize_no_launch(self, db: AsyncSession, process: "Process"):
+        """Finalize a fan-out version that launched no pod (all fragments linked/attached).
 
-        # 2. Defer the merge until EVERY batch of this version is terminal (plan 04). A version
-        #    owns up to P batches running in parallel; the canonical info.json must union ALL
-        #    batches' DONE fragments, so only the LAST batch to settle performs the merge. If any
-        #    fragment is still non-terminal, another batch's pod is still in flight — return and let
-        #    that batch's own completion trigger the merge. done_slugs below is therefore the set of
-        #    DONE fragments across the WHOLE version, not just this batch.
+        If every fragment is already terminal (pure link) assemble + roll up now; otherwise some
+        fragment is attached to an in-flight batch — just roll up (RUNNING), and that batch's
+        completion will terminalize the key and re-trigger this version's assembly.
+        """
+        import fsspec
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
         all_frags = (await db.execute(
-            select(VersionFragment).where(VersionFragment.process_version_id == self.id)
-        )).scalars().all()
+            select(VersionFragment).where(VersionFragment.process_version_id == self.id))).scalars().all()
+        terminal = {ProcessState.DONE, ProcessState.FAILED}
+        if all(f.state in terminal for f in all_frags):
+            storage_base = await get_storage_base_url(db, process.project_id)
+            storage_options = await get_fsspec_storage_options(db, process.project_id)
+            fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
+            await db.commit()
+            await self._assemble_version_from_store(db, process, fs, storage_base)
+        await self.update_state(db, process.project_id)
+
+    @staticmethod
+    async def _terminalize_batch(db: AsyncSession, batch: "Batch", fs, storage_base: str,
+                                 owning_process: "Process", owning_version: "ProcessVersion"):
+        """Freeze every fragment bound to `batch`'s keys, write the store markers, and roll the
+        store entries up. Returns the set of process_version_ids touched (to assemble/roll up).
+
+        The POD is prefix-scoped to its own ``processes/{proc}/{version}/`` output path and CANNOT
+        write the bucket-root ``fragments/{hash}/`` store, so the BACKEND (admin fsspec) owns it:
+
+        1. Per-attempt DONE/FAILED comes from the POD's version-local commit marker
+           ``processes/{owning_proc}/{owning_version}/fragments/{slug}.json`` (present ⟺ the attempt
+           wrote it last+atomically ⟹ DONE; absent on a terminal batch ⟹ FAILED — a dead pod can't
+           self-report). ``owning_*`` are the batch's OWN version/process; attached fragments from
+           other versions share this one attempt and its outcome, so one presence check per key
+           settles them all.
+        2. For a DONE key the backend COPIES that pod marker to the content-addressed store marker
+           ``fragments/{hash}/info.json`` — a link, not a byte copy: the marker's slice URLs point
+           at the pod's version-local output, read in place. It then advances the DB entry to DONE
+           with its ``output_location``.
+        3. For a FAILED key only RUNNING→FAILED (never un-DONE a key — a later version's success must
+           not retroactively un-fail an earlier one).
+
+        The owning batch is the single writer per key (the DB unique-constraint CAS guarantees one
+        launcher), so there is no write race on ``fragments/{hash}/info.json``.
+        """
+        import json as _json
+        affected = set()
+        # The keys THIS batch launched (its own fragments carry batch_id == batch.id reliably),
+        # grouped to the pod-marker slug(s) that could attest them (≥1 slug only in the rare case
+        # of two same-version parts narrowing to byte-identical inputs → one shared key).
+        launched = (await db.execute(
+            select(VersionFragment).where(VersionFragment.batch_id == batch.id))).scalars().all()
+        key_slugs = {}
+        for f in launched:
+            if f.content_key:
+                slug = f.part_path.split("/", 1)[1] if "/" in f.part_path else f.part_path
+                key_slugs.setdefault(f.content_key, []).append(slug)
+
+        for key, slugs in key_slugs.items():
+            present_marker_path = None
+            for slug in slugs:
+                pod_marker = (f"{storage_base}/processes/{owning_process.id}"
+                              f"/{owning_version.version}/fragments/{slug}.json")
+                p = pod_marker.split('://', 1)[1]
+                if fs.exists(p):
+                    present_marker_path = p
+                    break
+            present = present_marker_path is not None
+
+            entry = (await db.execute(select(FragmentStore).where(
+                FragmentStore.content_key == key))).scalar_one_or_none()
+            if present:
+                # Promote the pod's version-local marker to the content-addressed store marker
+                # (admin creds; a link — the slice URLs inside still point at the pod's output).
+                with fs.open(present_marker_path, 'r') as fh:
+                    marker = _json.load(fh)
+                store_path = (f"{storage_base}/{ProcessVersion._store_output_location(key)}"
+                              f"/info.json").split('://', 1)[1]
+                with fs.open(store_path, 'w') as fh:
+                    _json.dump(marker, fh, indent=2)
+                if entry is not None and entry.status != ProcessState.DONE:
+                    entry.status = ProcessState.DONE
+                    entry.output_location = ProcessVersion._store_output_location(key)
+                    entry.updated_at = datetime.utcnow()
+            else:
+                if entry is not None and entry.status == ProcessState.RUNNING:
+                    entry.status = ProcessState.FAILED
+                    entry.updated_at = datetime.utcnow()
+
+            # Freeze EVERY non-terminal fragment bound to this key — the launcher AND any attached
+            # ones in other versions (matched by key, not batch_id, so the small attach window where
+            # an attached fragment's batch_id isn't yet the owner's can't strand it).
+            for f in (await db.execute(select(VersionFragment).where(
+                    VersionFragment.content_key == key))).scalars().all():
+                if f.state not in (ProcessState.DONE, ProcessState.FAILED):
+                    f.state = ProcessState.DONE if present else ProcessState.FAILED
+                    affected.add(f.process_version_id)
+        await db.commit()
+        return affected
+
+    async def _assemble_version_from_store(self, db: AsyncSession, process: "Process", fs, storage_base: str):
+        """Assemble this fan-out version's output datasets from its fragments' store markers.
+
+        Deferred until every fragment is terminal (a still-running launched or attached fragment
+        means another pod is in flight — return and let its completion re-trigger). Then, for each
+        DONE fragment, read ``fragments/{hash}/info.json`` → per-output per-part ``index.json``
+        slices (the SDK wrote them beside the part data; read here with the backend's admin creds —
+        the pod cred is write-scoped). Group slices by output NAME, union their ``parts`` maps, and
+        write one canonical ``processes/{id}/{version}/datasets/{dataset_id}/info.json`` per output
+        with a backend-assigned, version-specific id. Part file URLs point at wherever the bytes
+        were first written — this version's dir for launched fragments, a prior version's for
+        linked ones (link, not copy). Idempotent: deterministic ids + skip-if-exists, so a
+        re-triggered assembly is harmless.
+        """
+        import json as _json
+        from backend.models import Dataset
+        import logging
+        logger = logging.getLogger(__name__)
+
+        all_frags = (await db.execute(
+            select(VersionFragment).where(VersionFragment.process_version_id == self.id))).scalars().all()
         terminal = {ProcessState.DONE, ProcessState.FAILED}
         if any(f.state not in terminal for f in all_frags):
-            await db.commit()
-            logger.info(f"Merge deferred: {sum(1 for f in all_frags if f.state in terminal)}/"
-                        f"{len(all_frags)} fragment(s) terminal — waiting for sibling batch(es)")
+            logger.info(f"Store assembly deferred for v{self.version}: "
+                        f"{sum(1 for f in all_frags if f.state in terminal)}/{len(all_frags)} terminal")
             return
-        done_slugs = {
-            (f.part_path.split("/", 1)[1] if "/" in f.part_path else f.part_path)
-            for f in all_frags if f.state == ProcessState.DONE
-        }
-        await db.commit()  # end the read transaction before the synchronous storage merge below
 
-        # 3. Merge the DONE fragments' per-part markers into each output's info.json.
-        datasets_prefix = f"{storage_base}/processes/{process.id}/{self.version}/datasets/"
-        bucket_and_path = datasets_prefix.split('://', 1)[1]
-        try:
-            dirs = fs.ls(bucket_and_path, detail=True)
-        except FileNotFoundError:
-            dirs = []
-
-        for dir_info in [d for d in dirs if d.get('type') == 'directory']:
-            dataset_dir = dir_info['name']
-            dataset_id = dataset_dir.rstrip('/').split('/')[-1]
-            parts_dir = f"{dataset_dir}/parts"
+        # Collect per-output merged parts across all DONE fragments.
+        outputs = {}  # output_name -> {"mime_type", "dataset_name", "parts": {slug: {...}}}
+        for f in all_frags:
+            if f.state != ProcessState.DONE or not f.content_key:
+                continue
+            marker_path = f"{storage_base}/{f.output_location}/info.json".split('://', 1)[1]
             try:
-                marker_items = fs.ls(parts_dir, detail=True)
+                with fs.open(marker_path, 'r') as fh:
+                    marker = _json.load(fh)
             except FileNotFoundError:
-                marker_items = []
-            marker_paths = sorted(
-                m['name'] for m in marker_items
-                if m.get('type') != 'directory' and m['name'].endswith('.index.json'))
+                logger.warning(f"DONE fragment {f.content_key} has no store marker at {marker_path}")
+                continue
+            for name, slice_url in (marker.get("outputs") or {}).items():
+                try:
+                    with fs.open(slice_url.split('://', 1)[1], 'r') as fh:
+                        sl = _json.load(fh)
+                except FileNotFoundError:
+                    logger.warning(f"Missing part slice {slice_url} for output {name!r}")
+                    continue
+                agg = outputs.setdefault(name, {
+                    "mime_type": sl.get("mime_type"),
+                    "dataset_name": sl.get("dataset_name") or name,
+                    "parts": {},
+                })
+                # Part keys are distinct per fragment, so this union never collides.
+                agg["parts"].update(sl.get("parts") or {})
 
-            merged = None
-            for mp in marker_paths:
-                slug_of = mp.split('/')[-1][:-len('.index.json')]
-                if slug_of not in done_slugs:
-                    continue  # never merge a FAILED/partial fragment's marker
-                with fs.open(mp, 'r') as f:
-                    marker = _json.load(f)
-                merged = marker if merged is None else _merge_fragment_json(merged, marker)
-
-            if merged is None:
-                continue  # no DONE fragment contributed to this output dir
-
-            # Write the canonical merged manifest and register the dataset (idempotent).
-            info_path = f"{dataset_dir}/info.json"
-            with fs.open(info_path, 'w') as f:
-                _json.dump(merged, f, indent=2)
-
+        for name, agg in outputs.items():
+            dataset_id = _backend_dataset_id(process.id, self.version, name)
+            info = {
+                "id": dataset_id,
+                "mime_type": agg["mime_type"],
+                "dataset_name": agg["dataset_name"],
+                "files": {},  # rootless: the merged dataset is parts-only
+                "parts": agg["parts"],
+            }
+            info_path = (f"{storage_base}/processes/{process.id}/{self.version}"
+                         f"/datasets/{dataset_id}/info.json").split('://', 1)[1]
+            with fs.open(info_path, 'w') as fh:
+                _json.dump(info, fh, indent=2)
             existing = (await db.execute(
                 select(Dataset).where(Dataset.id == dataset_id))).scalar_one_or_none()
             if existing:
                 continue
             db.add(Dataset(
                 id=dataset_id,
-                mime_type=merged.get("mime_type"),
+                mime_type=agg["mime_type"],
                 process_id=process.id,
                 process_name=process.name,
                 process_version_id=self.id,
-                dataset_name=merged.get("dataset_name"),
+                dataset_name=agg["dataset_name"],
                 project_id=process.project_id,
-                parts={"files": merged.get("files", {}), "parts": merged.get("parts", {})},
+                parts={"files": {}, "parts": agg["parts"]},
             ))
-            logger.info(f"Assembled dataset {dataset_id} ('{merged.get('dataset_name')}') "
-                        f"from {len(done_slugs)} fragment(s)")
+            logger.info(f"Assembled store-sourced dataset {dataset_id} ('{agg['dataset_name']}') "
+                        f"from {len(agg['parts'])} part(s) for v{self.version}")
         await db.commit()
 
     async def _create_outputs(self, db: AsyncSession, process: "Process", process_version: "ProcessVersion"):
@@ -2053,10 +2447,22 @@ class VersionFragment(Base):
     process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=False, index=True)
     part_path = Column(String(255), nullable=False, default="root")
     state = Column(Enum(ProcessState), default=ProcessState.QUEUED, nullable=False)
-    # The batch this fragment bound to. Nullable: a fragment that fails before any batch is
-    # launched (e.g. a balance-check rejection) binds to no batch. In this plan it is otherwise
-    # always the single batch. ondelete SET NULL so reaping/history never orphans the fragment row.
+    # The batch this fragment bound to. Nullable: a fragment that fails before any batch is launched
+    # (e.g. a balance-check rejection) binds to no batch; so does a LINKED or ATTACHED fragment —
+    # it runs no pod of this version, so its batch pointer is the OWNING (in-flight or prior) batch
+    # for an attach, or None for a link. ondelete SET NULL so reaping/history never orphans the row.
     batch_id = Column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # --- Content-addressed store binding (subplan 05) ---------------------------------------------
+    # content_key: the canonical hash of this fragment's narrowed process-spec document — its entry
+    # in the fragment_store. NULL for a legacy (migration) or degenerate whole-dataset "root"
+    # fragment, which owns its output directly and is never a link target.
+    content_key = Column(String(64), nullable=True, index=True)
+    # output_location: WHERE this fragment's commit marker + output live, recorded in place so legacy
+    # fragments (processes/{id}/{version}/datasets) and store fragments (fragments/{hash}) are read
+    # under ONE path — output discovery asks "is this fragment's marker present at its recorded
+    # location". A relative path under the project's storage_base. See fragment-store.md "Migration".
+    output_location = Column(String(1024), nullable=True)
 
     version = relationship("ProcessVersion", back_populates="fragments")
     batch = relationship("Batch", back_populates="fragments", foreign_keys=[batch_id])
@@ -2071,6 +2477,40 @@ class VersionFragment(Base):
         """
         db.add(self)
         await self.version.update_state(db, project_id)
+
+
+class FragmentStore(Base):
+    """One row per content key — the content-addressed memoization entry (subplan 05).
+
+    A fragment's result is a pure function of its inputs; this table makes that result
+    stored once and shared. ``content_key`` (the canonical hash of the narrowed spec doc)
+    is the PRIMARY KEY, and that uniqueness IS the compare-and-swap the resolve step relies
+    on (decision 4 — NO ``SELECT … FOR UPDATE`` / advisory locks): a same-instant
+    double-launch of one key collapses to a single row, the second inserter hits the unique
+    violation and ATTACHES instead; storage last-writer-wins on ``info.json`` is the
+    correctness backstop.
+
+    ``status`` is the LIVE/mutable roll-up over the entry's attempts, used ONLY to resolve a
+    FUTURE version (DONE → link, RUNNING → attach, FAILED/absent → launch). It is distinct
+    from a ``VersionFragment``'s FROZEN state: a later version succeeding flips this entry to
+    DONE but must NEVER retroactively flip an earlier version's failed fragment (fragment-store.md
+    "Two state notions"). The durable DONE fact is the ``fragments/{hash}/info.json`` marker in
+    storage, not this column — a dead pod cannot write its own failure, so FAILED is derived
+    from (batch terminal, marker absent), never self-reported.
+
+    ``batch_id`` points at the batch currently computing the key (NULL once no batch owns it).
+    ``output_location`` is the key-derived store prefix ``fragments/{hash}`` (relative to the
+    project storage_base) — so a DONE entry's output is found by a single GET of
+    ``{output_location}/info.json``, no DB round-trip to locate the bytes.
+    """
+    __tablename__ = "fragment_store"
+
+    content_key = Column(String(64), primary_key=True)
+    status = Column(Enum(ProcessState), nullable=False)
+    batch_id = Column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    output_location = Column(String(1024), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
 
 class ProcessLog(Base):

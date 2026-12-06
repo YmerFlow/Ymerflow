@@ -17,7 +17,14 @@ class Dataset(Base):
     process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=False, index=True)
     dataset_name = Column(String(255), nullable=False, index=True)
     project_id = Column(String(255), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
-    parts = Column(JSON, default=dict, nullable=False)  # New: {files: {mime_type: url}, part_name: {files: {mime_type: url}}} | Old: {part_name: {mime_type, file_url, geography_url}}
+    # New: {files: {mime_type: url}, parts: {part_name: {files: {mime_type: url}}}} | Old: {part_name: {mime_type, file_url, geography_url}}
+    # For a fan-out output assembled from the content-addressed fragment store (subplan 05), a
+    # part's URLs point at wherever that part's bytes were FIRST written — this version's dir for a
+    # freshly-computed (launched) fragment, or a PRIOR version's dir for a reused (linked/attached)
+    # one. That is link-not-copy: the manifest references the original producer's URL rather than
+    # duplicating bytes, so an unchanged part keeps byte-for-byte identity across versions. The
+    # fragment's store entry (fragments/{hash}/info.json) is the commit marker + link indirection.
+    parts = Column(JSON, default=dict, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships
