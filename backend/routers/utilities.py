@@ -12,7 +12,7 @@ from backend.services.cluster_providers import get_cluster_provider
 from backend.services.auth_service import get_current_user, AuthContext, resolve_project_for_read, ProjectReadAccess
 from backend.models.cluster import get_allowed_clusters
 from backend.models.storage_backend import get_allowed_storage_backends
-from backend.models.process import ProcessVersion, Process
+from backend.models.process import ProcessVersion, Process, Batch
 from backend.models.project import ProjectMember
 
 router = APIRouter(tags=["Utilities"])
@@ -164,31 +164,38 @@ async def cluster_queues(
             classified.append(classify_workload(wl, pod_by_job.get(owner_job)))
         classified = [c for c in classified if c["state"] not in ("done", "failed")]
 
-        # One DB query enriching by owner job name (Decision 2), eager-loading process→project
-        # and tags so serialization touches no lazy relationships.
+        # One DB query enriching by owner job name (Decision 2). The Job name is now the batch's
+        # UUID, and k8s_job_name / started_at live on the Batch — so join the version through its
+        # batch, eager-loading version→process→project and version→tags so serialization touches no
+        # lazy relationship. pv_by_job maps Job name → ProcessVersion; started_by_job → the batch's
+        # billing clock (used only for admitted-order tie-breaking).
         job_names = [c["owner_job_name"] for c in classified if c["owner_job_name"]]
         pv_by_job = {}
+        started_by_job = {}
         if job_names:
-            rows = await db.scalars(
-                select(ProcessVersion)
-                .where(ProcessVersion.k8s_job_name.in_(job_names))
+            batches = await db.scalars(
+                select(Batch)
+                .where(Batch.k8s_job_name.in_(job_names))
                 .options(
-                    selectinload(ProcessVersion.process).selectinload(Process.project),
-                    selectinload(ProcessVersion.tags),
+                    selectinload(Batch.version).selectinload(ProcessVersion.process).selectinload(Process.project),
+                    selectinload(Batch.version).selectinload(ProcessVersion.tags),
                 )
             )
-            pv_by_job = {pv.k8s_job_name: pv for pv in rows}
+            for b in batches:
+                pv_by_job[b.k8s_job_name] = b.version
+                started_by_job[b.k8s_job_name] = b.started_at
             # Free the pooled connection before serialization and the get_cluster_queue_limits K8s
-            # call below (see docs/plans/done/db-pool-commit-before-k8s-io.md). process→project and
-            # tags are eager-loaded, so post-commit serialization touches no lazy relationship.
+            # call below (see docs/plans/done/db-pool-commit-before-k8s-io.md). version→process→
+            # project and tags are eager-loaded, so post-commit serialization touches no lazy
+            # relationship.
             await db.commit()
 
         # Order: admitted first (tie-break started_at/creation asc), then pending by
         # (−priority, workload creationTimestamp asc). Sort keys are strings/ints only.
         def sort_key(c):
-            pv = pv_by_job.get(c["owner_job_name"])
+            started_at = started_by_job.get(c["owner_job_name"])
             if c["admitted"]:
-                started = pv.started_at.isoformat() if (pv and pv.started_at) else (c["created_at"] or "")
+                started = started_at.isoformat() if started_at else (c["created_at"] or "")
                 return (0, 0, started)
             return (1, -c["priority"], c["created_at"] or "")
 

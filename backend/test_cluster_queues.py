@@ -25,7 +25,7 @@ from backend.models.user import User
 from backend.models.project import Project, ProjectMember
 from backend.models.environment import Environment
 from backend.models.cluster import Cluster
-from backend.models.process import Process, ProcessVersion, ProcessTag, ProcessState
+from backend.models.process import Process, ProcessVersion, ProcessTag, ProcessState, Batch
 from backend.models.process import process_version_tags_table
 
 from backend.routers import utilities
@@ -139,49 +139,68 @@ async def _seed_and_run():
         tag = ProcessTag(id="t1", project_id="p1", name="prod", color="#28a745")
         db.add(tag)
 
+        # type/environment are now per-version (ProcessVersion), not on Process.
         # proc1: in P1, STARTED BY B, running pod — A must still see it in FULL (membership).
-        proc1 = Process(id="proc1", name="invert_aem", type="aem_inversion",
-                        environment_id="env1", project_id="p1")
+        proc1 = Process(id="proc1", name="invert_aem", project_id="p1")
         # proc3: in P1, pod coming up (Pending) — A member, full, state "starting".
-        proc3 = Process(id="proc3", name="grid_mag", type="mag_gridding",
-                        environment_id="env1", project_id="p1")
+        proc3 = Process(id="proc3", name="grid_mag", project_id="p1")
         # proc2: in P2, no pod yet — A is NOT a member, redacted, state "queued".
-        proc2 = Process(id="proc2", name="secret_proc", type="secret_type",
-                        environment_id="env1", project_id="p2")
+        proc2 = Process(id="proc2", name="secret_proc", project_id="p2")
         # proc_done: in P1 (MEMBER), Succeeded pod — a finished member job must DROP OUT
         #            (this is bug #1: finished jobs used to render as running).
-        proc_done = Process(id="proc_done", name="old_run", type="aem_inversion",
-                            environment_id="env1", project_id="p1")
+        proc_done = Process(id="proc_done", name="old_run", project_id="p1")
         # proc_failgone: in P1 (MEMBER), Workload marked Finished/Failed but its pod is already
         #               gone (garbage-collected on prod). Must DROP OUT — without the workload
         #               Finished check this rendered as "queued" forever (the reported bug).
-        proc_failgone = Process(id="proc_failgone", name="crashed_run", type="aem_inversion",
-                                environment_id="env1", project_id="p1")
+        proc_failgone = Process(id="proc_failgone", name="crashed_run", project_id="p1")
         db.add_all([proc1, proc2, proc3, proc_done, proc_failgone])
         await db.flush()
 
         from datetime import datetime
-        pv1 = ProcessVersion(process_id="proc1", version=1, parameters={},
-                             state=ProcessState.RUNNING, k8s_job_name="process-proc1-v1",
+        # The Kueue-queue correlation now joins Batch by k8s_job_name; k8s_job_name and the billing
+        # clock (started_at) live on the Batch. deadline_seconds/resource_requests/k8s_cluster_id
+        # stay on ProcessVersion. Each version gets one batch (1:1:1) carrying its Job name.
+        pv1 = ProcessVersion(process_id="proc1", version=1, type="aem_inversion",
+                             environment_id="env1", parameters={},
+                             state=ProcessState.RUNNING,
                              k8s_cluster_id="c1", resource_requests={"cpu": "1000m", "memory": "2Gi"},
-                             deadline_seconds=3600, started_at=datetime(2026, 1, 1, 0, 0, 5))
-        pv2 = ProcessVersion(process_id="proc2", version=1, parameters={},
-                             state=ProcessState.QUEUED, k8s_job_name="process-proc2-v1",
+                             deadline_seconds=3600)
+        pv2 = ProcessVersion(process_id="proc2", version=1, type="secret_type",
+                             environment_id="env1", parameters={},
+                             state=ProcessState.QUEUED,
                              k8s_cluster_id="c1", resource_requests={"cpu": "2000m", "memory": "8Gi"},
                              deadline_seconds=7200)
-        pv3 = ProcessVersion(process_id="proc3", version=2, parameters={},
-                             state=ProcessState.STARTING, k8s_job_name="process-proc3-v1",
+        pv3 = ProcessVersion(process_id="proc3", version=2, type="mag_gridding",
+                             environment_id="env1", parameters={},
+                             state=ProcessState.STARTING,
                              k8s_cluster_id="c1", resource_requests={"cpu": "500m", "memory": "1Gi"},
                              deadline_seconds=1800)
-        pv_done = ProcessVersion(process_id="proc_done", version=1, parameters={},
-                                 state=ProcessState.DONE, k8s_job_name="process-done-v1",
+        pv_done = ProcessVersion(process_id="proc_done", version=1, type="aem_inversion",
+                                 environment_id="env1", parameters={},
+                                 state=ProcessState.DONE,
                                  k8s_cluster_id="c1", resource_requests={"cpu": "1000m", "memory": "2Gi"},
                                  deadline_seconds=3600)
-        pv_failgone = ProcessVersion(process_id="proc_failgone", version=1, parameters={},
-                                     state=ProcessState.FAILED, k8s_job_name="process-failgone-v1",
+        pv_failgone = ProcessVersion(process_id="proc_failgone", version=1, type="aem_inversion",
+                                     environment_id="env1", parameters={},
+                                     state=ProcessState.FAILED,
                                      k8s_cluster_id="c1", resource_requests={"cpu": "1000m", "memory": "2Gi"},
                                      deadline_seconds=3600)
         db.add_all([pv1, pv2, pv3, pv_done, pv_failgone])
+        await db.flush()
+
+        import uuid as _uuid
+        db.add_all([
+            Batch(id=str(_uuid.uuid4()), process_version_id=pv1.id, batch_index=0,
+                  k8s_job_name="process-proc1-v1", started_at=datetime(2026, 1, 1, 0, 0, 5)),
+            Batch(id=str(_uuid.uuid4()), process_version_id=pv2.id, batch_index=0,
+                  k8s_job_name="process-proc2-v1"),
+            Batch(id=str(_uuid.uuid4()), process_version_id=pv3.id, batch_index=0,
+                  k8s_job_name="process-proc3-v1"),
+            Batch(id=str(_uuid.uuid4()), process_version_id=pv_done.id, batch_index=0,
+                  k8s_job_name="process-done-v1"),
+            Batch(id=str(_uuid.uuid4()), process_version_id=pv_failgone.id, batch_index=0,
+                  k8s_job_name="process-failgone-v1"),
+        ])
         await db.flush()
 
         # tag proc1 v1

@@ -25,6 +25,7 @@ import io
 import logging
 import os
 import types
+import uuid
 from unittest import mock
 
 import pytest
@@ -36,7 +37,7 @@ from backend.database import Base
 from backend.models.project import Project
 from backend.models.environment import Environment
 from backend.models.cluster import Cluster
-from backend.models.process import Process, ProcessVersion, ProcessState
+from backend.models.process import Process, ProcessVersion, ProcessState, Batch, VersionFragment
 
 logger = logging.getLogger("test_monitor_resilience")
 
@@ -51,7 +52,13 @@ async def _make_db():
 
 
 async def _seed_version(Session, *, state, k8s_job_name="job-1", last_monitored_at=None, version=1):
-    """Seed a project/environment/process/process_version and return (process_id, version)."""
+    """Seed a project/environment/process/process_version + its root fragment + its batch.
+
+    Returns (process_id, version, batch_id). The per-run execution fields (k8s_job_name,
+    last_monitored_at, started_at, the log_* tracking) now live on the Batch — one Batch is one
+    k8s Job/pod — and the version's state is a roll-up of its fragments, so a root VersionFragment
+    is seeded in `state` too.
+    """
     async with Session() as db:
         db.add(Project(id="p1", name="Proj"))
         db.add(Environment(id="env1", name="env", docker_image="img"))
@@ -61,20 +68,33 @@ async def _seed_version(Session, *, state, k8s_job_name="job-1", last_monitored_
         await db.flush()
         pv = ProcessVersion(
             process_id="proc-1", version=version, type="import", environment_id="env1",
-            parameters={}, state=state, k8s_job_name=k8s_job_name,
-            last_monitored_at=last_monitored_at,
+            parameters={}, state=state,
         )
         db.add(pv)
+        await db.flush()
+        batch = Batch(
+            id=str(uuid.uuid4()), process_version_id=pv.id, batch_index=0,
+            k8s_job_name=k8s_job_name, last_monitored_at=last_monitored_at,
+        )
+        db.add(batch)
+        db.add(VersionFragment(
+            process_version_id=pv.id, part_path="root", state=state, batch_id=batch.id,
+        ))
         await db.commit()
-    return "proc-1", version
+        batch_id = batch.id
+    return "proc-1", version, batch_id
 
 
 async def _get_state(Session, process_id, version):
+    """Return (version state, batch heartbeat). The heartbeat (last_monitored_at) lives on the batch."""
     async with Session() as db:
         pv = (await db.execute(select(ProcessVersion).where(
             ProcessVersion.process_id == process_id, ProcessVersion.version == version
         ))).scalar_one()
-        return pv.state, pv.last_monitored_at
+        batch = (await db.execute(select(Batch).where(
+            Batch.process_version_id == pv.id
+        ))).scalars().first()
+        return pv.state, (batch.last_monitored_at if batch else None)
 
 
 class _FakeLogManager:
@@ -92,7 +112,7 @@ class _FakeLogManager:
 
 async def _run_catch_all_leaves_state():
     Session = await _make_db()
-    pid, ver = await _seed_version(Session, state=ProcessState.RUNNING)
+    pid, ver, batch_id = await _seed_version(Session, state=ProcessState.RUNNING)
 
     async def _boom(*a, **k):
         raise RuntimeError("simulated monitor-side failure (e.g. pool timeout)")
@@ -106,7 +126,7 @@ async def _run_catch_all_leaves_state():
          mock.patch("backend.services.k8s_client.k8s_clients.get", lambda cluster: mock.Mock()), \
          mock.patch("backend.services.job_orchestrator.get_job_status", _boom):
         # Must NOT raise, and must NOT terminalize.
-        await ProcessVersion.monitor_job(pid, ver)
+        await ProcessVersion.monitor_job(batch_id)
 
     state, hb = await _get_state(Session, pid, ver)
     assert state == ProcessState.RUNNING, f"monitor self-failed: state={state}"
@@ -121,17 +141,19 @@ def test_catch_all_never_self_fails():
 
 async def _run_ttl_404(marker_present):
     Session = await _make_db()
-    pid, ver = await _seed_version(Session, state=ProcessState.RUNNING)
+    pid, ver, batch_id = await _seed_version(Session, state=ProcessState.RUNNING)
     called = {}
 
     async def _marker(db, process, version):
         return marker_present
 
-    async def _spy_completion(pv, process, job_name, status, db, lg, kc):
+    async def _spy_completion(batch, pv, process, job_name, status, db, lg, kc):
         called["status"] = status
-        await pv.update_state(db, ProcessState.DONE, process.project_id)
+        # record_state is the new orchestration entry point (sets the fragment(s) then rolls up).
+        await pv.record_state(db, ProcessState.DONE, process.project_id)
 
     async with Session() as db:
+        batch = (await db.execute(select(Batch).where(Batch.id == batch_id))).scalar_one()
         pv = (await db.execute(select(ProcessVersion).options().where(
             ProcessVersion.process_id == pid, ProcessVersion.version == ver
         ))).scalar_one()
@@ -140,7 +162,7 @@ async def _run_ttl_404(marker_present):
         with mock.patch.object(ProcessVersion, "_completion_marker_present", staticmethod(_marker)), \
              mock.patch.object(ProcessVersion, "_handle_job_completion", staticmethod(_spy_completion)):
             await ProcessVersion._resolve_ttl_404(
-                pv, process, "job-1", db, logger, _FakeLogManager(), mock.Mock()
+                batch, pv, process, "job-1", db, logger, _FakeLogManager(), mock.Mock()
             )
 
     state, _ = await _get_state(Session, pid, ver)
@@ -167,6 +189,24 @@ async def _run_resume_recover():
     fresh = datetime.utcnow()
     stale = datetime.utcnow() - timedelta(seconds=10_000)
 
+    # The sweep is now batch-keyed: it finds orphaned Batches of non-terminal versions and spawns
+    # monitor_job(batch_id). The per-run execution fields (k8s_job_name/last_monitored_at) live on
+    # the Batch, so each version gets a batch; batch_to_version maps the batch id the spy receives
+    # back to its version number for the assertion.
+    batch_to_version = {}
+
+    async def _mk(db, v, state, job, hb):
+        pv = ProcessVersion(process_id="proc-1", version=v, type="import", environment_id="env1",
+                            parameters={}, state=state)
+        db.add(pv)
+        await db.flush()
+        batch = Batch(id=str(uuid.uuid4()), process_version_id=pv.id, batch_index=0,
+                      k8s_job_name=job, last_monitored_at=hb)
+        db.add(batch)
+        db.add(VersionFragment(process_version_id=pv.id, part_path="root", state=state,
+                               batch_id=batch.id))
+        batch_to_version[batch.id] = v
+
     # Three non-terminal versions + relationships, plus a terminal one that must be ignored.
     async with Session() as db:
         db.add(Project(id="p1", name="Proj"))
@@ -175,21 +215,17 @@ async def _run_resume_recover():
         db.add(Process(id="proc-1", name="P", project_id="p1"))
         await db.flush()
 
-        def mk(v, state, job, hb):
-            return ProcessVersion(process_id="proc-1", version=v, type="import", environment_id="env1",
-                                  parameters={}, state=state, k8s_job_name=job,
-                                  last_monitored_at=hb)
-        db.add(mk(1, ProcessState.RUNNING, "job-stale", stale))   # orphan -> re-attach
-        db.add(mk(2, ProcessState.STARTING, "job-null", None))    # never monitored -> re-attach
-        db.add(mk(3, ProcessState.RUNNING, "job-fresh", fresh))   # live monitor -> skip
-        db.add(mk(4, ProcessState.QUEUED, None, None))            # pre-job setup (no job) -> skip
-        db.add(mk(5, ProcessState.DONE, "job-done", stale))       # terminal -> not a recover target
+        await _mk(db, 1, ProcessState.RUNNING, "job-stale", stale)   # orphan -> re-attach
+        await _mk(db, 2, ProcessState.STARTING, "job-null", None)    # never monitored -> re-attach
+        await _mk(db, 3, ProcessState.RUNNING, "job-fresh", fresh)   # live monitor -> skip
+        await _mk(db, 4, ProcessState.QUEUED, None, None)            # pre-job setup (no job) -> skip
+        await _mk(db, 5, ProcessState.DONE, "job-done", stale)       # terminal -> not a recover target
         await db.commit()
 
     attached = []
 
-    async def _spy_monitor(process_id, version):
-        attached.append((process_id, version))
+    async def _spy_monitor(batch_id):
+        attached.append(batch_to_version[batch_id])
 
     with mock.patch("backend.database.async_session_maker", Session), \
          mock.patch.object(ProcessVersion, "monitor_job", staticmethod(_spy_monitor)):
@@ -198,7 +234,7 @@ async def _run_resume_recover():
         for _ in range(5):
             await asyncio.sleep(0)
 
-    return sorted(v for (_, v) in attached)
+    return sorted(attached)
 
 
 def test_resume_recover_respects_heartbeat_and_job():
@@ -210,24 +246,34 @@ async def _run_resume_recover_startup():
     """respect_heartbeat=False (startup): re-attach EVERY non-terminal version regardless of heartbeat."""
     from datetime import datetime
     Session = await _make_db()
+    batch_to_version = {}
+
+    async def _mk(db, v, state, job, hb):
+        pv = ProcessVersion(process_id="proc-1", version=v, type="import", environment_id="env1",
+                            parameters={}, state=state)
+        db.add(pv)
+        await db.flush()
+        batch = Batch(id=str(uuid.uuid4()), process_version_id=pv.id, batch_index=0,
+                      k8s_job_name=job, last_monitored_at=hb)
+        db.add(batch)
+        db.add(VersionFragment(process_version_id=pv.id, part_path="root", state=state,
+                               batch_id=batch.id))
+        batch_to_version[batch.id] = v
+
     async with Session() as db:
         db.add(Project(id="p1", name="Proj"))
         db.add(Environment(id="env1", name="env", docker_image="img"))
         await db.flush()
         db.add(Process(id="proc-1", name="P", project_id="p1"))
         await db.flush()
-        db.add(ProcessVersion(process_id="proc-1", version=1, type="import", environment_id="env1",
-                              parameters={}, state=ProcessState.RUNNING, k8s_job_name="j1",
-                              last_monitored_at=datetime.utcnow()))
-        db.add(ProcessVersion(process_id="proc-1", version=2, type="import", environment_id="env1",
-                              parameters={}, state=ProcessState.DONE, k8s_job_name="j2",
-                              last_monitored_at=None))
+        await _mk(db, 1, ProcessState.RUNNING, "j1", datetime.utcnow())
+        await _mk(db, 2, ProcessState.DONE, "j2", None)
         await db.commit()
 
     attached = []
 
-    async def _spy_monitor(process_id, version):
-        attached.append(version)
+    async def _spy_monitor(batch_id):
+        attached.append(batch_to_version[batch_id])
 
     with mock.patch("backend.database.async_session_maker", Session), \
          mock.patch.object(ProcessVersion, "monitor_job", staticmethod(_spy_monitor)):
@@ -267,6 +313,17 @@ async def _run_resume_reap():
     stale = datetime.utcnow() - timedelta(seconds=10_000)
     fresh = datetime.utcnow()
 
+    async def _mk(db, v, state, job, hb):
+        pv = ProcessVersion(process_id="proc-1", version=v, type="import", environment_id="env1",
+                            parameters={}, state=state)
+        db.add(pv)
+        await db.flush()
+        batch = Batch(id=str(uuid.uuid4()), process_version_id=pv.id, batch_index=0,
+                      k8s_job_name=job, last_monitored_at=hb)
+        db.add(batch)
+        db.add(VersionFragment(process_version_id=pv.id, part_path="root", state=state,
+                               batch_id=batch.id))
+
     async with Session() as db:
         db.add(Project(id="p1", name="Proj"))
         db.add(Environment(id="env1", name="env", docker_image="img"))
@@ -275,22 +332,16 @@ async def _run_resume_reap():
         db.add(Process(id="proc-1", name="P", project_id="p1"))
         await db.flush()
         # Terminal + live Job + no live monitor -> REAP.
-        db.add(ProcessVersion(process_id="proc-1", version=1, type="import", environment_id="env1",
-                              parameters={}, state=ProcessState.FAILED, k8s_job_name="job-leftover",
-                              last_monitored_at=stale))
+        await _mk(db, 1, ProcessState.FAILED, "job-leftover", stale)
         # Terminal + live Job but a monitor is still live (fresh heartbeat) -> skip (it reaps inline).
-        db.add(ProcessVersion(process_id="proc-1", version=2, type="import", environment_id="env1",
-                              parameters={}, state=ProcessState.DONE, k8s_job_name="job-livemon",
-                              last_monitored_at=fresh))
+        await _mk(db, 2, ProcessState.DONE, "job-livemon", fresh)
         # A live Job whose version is still RUNNING -> never reaped.
-        db.add(ProcessVersion(process_id="proc-1", version=3, type="import", environment_id="env1",
-                              parameters={}, state=ProcessState.RUNNING, k8s_job_name="job-running",
-                              last_monitored_at=fresh))
+        await _mk(db, 3, ProcessState.RUNNING, "job-running", fresh)
         await db.commit()
 
     fake = _FakeK8s(["job-leftover", "job-livemon", "job-running", "job-unknown"])
 
-    async def _noop_monitor(process_id, version):
+    async def _noop_monitor(batch_id):
         pass
 
     with mock.patch("backend.database.async_session_maker", Session), \

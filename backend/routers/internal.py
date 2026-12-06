@@ -45,24 +45,33 @@ async def refresh_storage_credentials(
     """
     from backend.services.storage_credentials import get_strategy
     from backend.services.storage_protocols import get_protocol_handler
+    from backend.models.process import Batch
 
     token_hash = hashlib.sha256(x_storage_refresh_token.encode()).hexdigest()
 
+    # The refresh token hash lives on the Batch (one pod = one minted credential). Match it
+    # against the version's batch(es); in this plan there is exactly one.
     stmt = (
-        select(ProcessVersion)
-        .options(selectinload(ProcessVersion.process))
-        .where(ProcessVersion.process_id == process_id, ProcessVersion.version == version)
+        select(Batch)
+        .join(ProcessVersion, Batch.process_version_id == ProcessVersion.id)
+        .options(selectinload(Batch.version).selectinload(ProcessVersion.process))
+        .where(
+            ProcessVersion.process_id == process_id,
+            ProcessVersion.version == version,
+            Batch.refresh_token_hash.isnot(None),
+        )
     )
     result = await db.execute(stmt)
-    process_version = result.scalar_one_or_none()
+    candidate_batches = result.scalars().all()
 
-    if process_version is None or not process_version.refresh_token_hash:
+    if not candidate_batches:
         raise HTTPException(status_code=404, detail="No refreshable storage credential for this job")
 
-    if process_version.refresh_token_hash != token_hash:
+    batch = next((b for b in candidate_batches if b.refresh_token_hash == token_hash), None)
+    if batch is None:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
-    project_id = process_version.process.project_id
+    project_id = batch.version.process.project_id
     stmt = select(Project).where(Project.id == project_id)
     result = await db.execute(stmt)
     project = result.scalar_one_or_none()

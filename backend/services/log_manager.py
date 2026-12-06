@@ -1,4 +1,10 @@
-"""Log Manager - Unified log retrieval for Kubernetes jobs"""
+"""Log Manager - Unified log retrieval for Kubernetes jobs.
+
+Keyed per Batch — one Batch is one Kubernetes Job/pod, and logs are per-pod. The batch owns the
+log-retrieval tracking fields (log_retrieval_state / log_stream_position / log_last_timestamp /
+log_checkpoint) and the k8s_job_name; the ProcessLog rows this writes stay attributed to the
+batch's version (process_id, version), reached via batch.version.
+"""
 
 import asyncio
 import hashlib
@@ -10,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database import async_session_maker
-from backend.models.process import ProcessVersion, ProcessLog, Process
+from backend.models.process import ProcessVersion, ProcessLog, Process, Batch
 from backend.services.k8s_client import k8s_clients, API_REQUEST_TIMEOUT_SECONDS
 from backend.models.cluster import get_cluster_for_process_version
 
@@ -28,32 +34,30 @@ class LogRetrievalState:
 
 
 class LogManager:
-    """Manages log retrieval lifecycle for a process version"""
+    """Manages log retrieval lifecycle for a single Batch (one k8s Job/pod)."""
 
-    def __init__(self, process_id: str, version: int):
-        self.process_id = process_id
-        self.version = version
+    def __init__(self, batch_id: str):
+        self.batch_id = batch_id
         self.stream_task: Optional[asyncio.Task] = None
         self.events_retrieved: Set[str] = set()
         self._checkpoint_counter = 0
         self._last_checkpoint_time = datetime.utcnow()
         self._k8s_client = None  # resolved lazily, cached — a job's cluster never changes
 
-    async def _get_k8s_client(self, pv: ProcessVersion, db: AsyncSession):
+    async def _get_k8s_client(self, batch: Batch, db: AsyncSession):
         if self._k8s_client is None:
-            cluster = await get_cluster_for_process_version(db, pv)
+            cluster = await get_cluster_for_process_version(db, batch.version)
             self._k8s_client = k8s_clients.get(cluster)
         return self._k8s_client
 
-    async def _get_process_version(self, db: AsyncSession) -> ProcessVersion:
-        """Fetch process version with relationships loaded"""
+    async def _get_batch(self, db: AsyncSession) -> Batch:
+        """Fetch the batch with its version loaded (for process_id/version + cluster)."""
         from sqlalchemy.orm import selectinload
 
-        stmt = select(ProcessVersion).options(
-            selectinload(ProcessVersion.process)
+        stmt = select(Batch).options(
+            selectinload(Batch.version)
         ).where(
-            ProcessVersion.process_id == self.process_id,
-            ProcessVersion.version == self.version
+            Batch.id == self.batch_id
         )
         result = await db.execute(stmt)
         return result.scalar_one()
@@ -61,51 +65,51 @@ class LogManager:
     async def start_retrieval(self):
         """Main entry point - called once when pod is available"""
         async with async_session_maker() as db:
-            pv = await self._get_process_version(db)
+            batch = await self._get_batch(db)
 
             # Check current state
-            if pv.log_retrieval_state == LogRetrievalState.COMPLETE:
-                logger.info(f"Logs already complete for {self.process_id} v{self.version}")
+            if batch.log_retrieval_state == LogRetrievalState.COMPLETE:
+                logger.info(f"Logs already complete for batch {self.batch_id}")
                 return  # Already done
 
-            if pv.log_retrieval_state == LogRetrievalState.STREAMING:
+            if batch.log_retrieval_state == LogRetrievalState.STREAMING:
                 # Resume from checkpoint (backend restart case)
-                logger.info(f"Resuming log streaming for {self.process_id} v{self.version}")
-                await self._resume_streaming(pv, db)
+                logger.info(f"Resuming log streaming for batch {self.batch_id}")
+                await self._resume_streaming(batch, db)
             else:
                 # Start fresh
-                logger.info(f"Starting new log retrieval for {self.process_id} v{self.version}")
-                await self._start_new_retrieval(pv, db)
+                logger.info(f"Starting new log retrieval for batch {self.batch_id}")
+                await self._start_new_retrieval(batch, db)
 
-    async def _start_new_retrieval(self, pv: ProcessVersion, db: AsyncSession):
+    async def _start_new_retrieval(self, batch: Batch, db: AsyncSession):
         """Start log retrieval for the first time"""
-        if not pv.k8s_job_name:
-            logger.warning(f"No K8s job name for {self.process_id} v{self.version}")
+        if not batch.k8s_job_name:
+            logger.warning(f"No K8s job name for batch {self.batch_id}")
             return
 
-        client = await self._get_k8s_client(pv, db)
+        client = await self._get_k8s_client(batch, db)
         # End the read transaction before the K8s call; writes below re-open and commit.
         await db.commit()
-        pod = await client.get_pod_for_job(pv.k8s_job_name)
+        pod = await client.get_pod_for_job(batch.k8s_job_name)
 
         if not pod:
             # No pod yet - wait for it
-            pv.log_retrieval_state = LogRetrievalState.NOT_STARTED
+            batch.log_retrieval_state = LogRetrievalState.NOT_STARTED
             await db.commit()
-            logger.info(f"No pod yet for job {pv.k8s_job_name}")
+            logger.info(f"No pod yet for job {batch.k8s_job_name}")
             return
 
         pod_name = pod.metadata.name
-        logger.info(f"Found pod {pod_name} for job {pv.k8s_job_name}")
+        logger.info(f"Found pod {pod_name} for job {batch.k8s_job_name}")
 
         # Retrieve job-level events FIRST (before pod starts)
-        await self._retrieve_job_events(pv, db)
+        await self._retrieve_job_events(batch, db)
 
         # Check if container is running
         if await client.is_pod_container_running(pod_name):
             # Container running - start streaming
             logger.info(f"Container running, starting log stream for pod {pod_name}")
-            await self._start_streaming(pv, pod_name, db)
+            await self._start_streaming(batch, pod_name, db)
         else:
             # Container not running yet or already terminated
             container_status = await self._get_container_status(pod_name, client)
@@ -113,12 +117,12 @@ class LogManager:
 
             if container_status == "waiting":
                 # Waiting to start (image pull, etc.)
-                await self._retrieve_pod_events(pv, pod_name, db)
-                pv.log_retrieval_state = LogRetrievalState.NOT_STARTED
+                await self._retrieve_pod_events(batch, pod_name, db)
+                batch.log_retrieval_state = LogRetrievalState.NOT_STARTED
             elif container_status == "terminated":
                 # Already finished - retrieve historical logs
                 logger.info(f"Container already terminated, retrieving historical logs")
-                await self._retrieve_historical_logs(pv, pod_name, db)
+                await self._retrieve_historical_logs(batch, pod_name, db)
 
         await db.commit()
 
@@ -139,10 +143,10 @@ class LogManager:
             logger.error(f"Error getting container status: {e}")
             return "unknown"
 
-    async def _start_streaming(self, pv: ProcessVersion, pod_name: str, db: AsyncSession):
+    async def _start_streaming(self, batch: Batch, pod_name: str, db: AsyncSession):
         """Start streaming logs from running container"""
-        pv.log_retrieval_state = LogRetrievalState.STREAMING
-        pv.log_stream_position = datetime.utcnow().isoformat()
+        batch.log_retrieval_state = LogRetrievalState.STREAMING
+        batch.log_stream_position = datetime.utcnow().isoformat()
         await db.commit()
 
         # Start streaming task (non-blocking)
@@ -156,10 +160,10 @@ class LogManager:
         try:
             since_time = None
             async with async_session_maker() as db:
-                pv = await self._get_process_version(db)
-                if pv.log_stream_position:
-                    since_time = pv.log_stream_position
-                client = await self._get_k8s_client(pv, db)
+                batch = await self._get_batch(db)
+                if batch.log_stream_position:
+                    since_time = batch.log_stream_position
+                client = await self._get_k8s_client(batch, db)
 
             logger.info(f"Starting log stream for pod {pod_name}, since_time={since_time}")
 
@@ -178,8 +182,8 @@ class LogManager:
             from backend.services.websocket_service import ws_manager
 
             async with async_session_maker() as db:
-                pv = await self._get_process_version(db)
-                # pv was just loaded; end that read transaction so nothing is held while buffering.
+                batch = await self._get_batch(db)
+                # batch was just loaded; end that read transaction so nothing is held while buffering.
                 await db.commit()
 
                 async def _flush():
@@ -188,11 +192,11 @@ class LogManager:
                         return
                     last_ts = None
                     for msg, ts in pending:
-                        await self._add_log_deduplicated(pv, db, msg, ts, broadcast=False)
+                        await self._add_log_deduplicated(batch, db, msg, ts, broadcast=False)
                         last_ts = ts
                     if last_ts is not None:
-                        pv.log_stream_position = last_ts.isoformat()
-                        pv.log_last_timestamp = last_ts
+                        batch.log_stream_position = last_ts.isoformat()
+                        batch.log_last_timestamp = last_ts
                     await db.commit()
                     pending.clear()
 
@@ -205,7 +209,7 @@ class LogManager:
 
                     # Broadcast live (no DB); persistence is batched below.
                     await ws_manager.broadcast_log(
-                        pv.process_id, {"timestamp": timestamp.isoformat(), "message": log_line}
+                        batch.version.process_id, {"timestamp": timestamp.isoformat(), "message": log_line}
                     )
                     pending.append((log_line, timestamp))
                     self._checkpoint_counter += 1
@@ -219,7 +223,7 @@ class LogManager:
                 # Stream ended naturally
                 logger.info(f"Log stream ended for pod {pod_name}")
                 await _flush()
-                pv.log_retrieval_state = LogRetrievalState.STREAM_ENDED
+                batch.log_retrieval_state = LogRetrievalState.STREAM_ENDED
                 await db.commit()
 
         except asyncio.CancelledError:
@@ -228,31 +232,31 @@ class LogManager:
         except Exception as e:
             logger.error(f"Stream error for pod {pod_name}: {e}", exc_info=True)
             async with async_session_maker() as db:
-                pv = await self._get_process_version(db)
+                batch = await self._get_batch(db)
                 # Persist whatever was buffered but not yet flushed (already broadcast live), then
                 # the interruption warning. Keep state STREAMING so it can be resumed.
                 for msg, ts in pending:
-                    await self._add_log_deduplicated(pv, db, msg, ts, broadcast=False)
+                    await self._add_log_deduplicated(batch, db, msg, ts, broadcast=False)
                 await self._add_log_deduplicated(
-                    pv, db, f"WARNING: Log stream interrupted: {e}", datetime.utcnow()
+                    batch, db, f"WARNING: Log stream interrupted: {e}", datetime.utcnow()
                 )
                 await db.commit()
 
-    async def _resume_streaming(self, pv: ProcessVersion, db: AsyncSession):
+    async def _resume_streaming(self, batch: Batch, db: AsyncSession):
         """Resume streaming after backend restart"""
-        if not pv.k8s_job_name:
-            logger.warning(f"No K8s job name for resuming {self.process_id} v{self.version}")
+        if not batch.k8s_job_name:
+            logger.warning(f"No K8s job name for resuming batch {self.batch_id}")
             return
 
-        client = await self._get_k8s_client(pv, db)
+        client = await self._get_k8s_client(batch, db)
         # End the read transaction before the K8s call; writes below re-open and commit.
         await db.commit()
-        pod = await client.get_pod_for_job(pv.k8s_job_name)
+        pod = await client.get_pod_for_job(batch.k8s_job_name)
 
         if not pod:
             # Pod deleted - switch to historical or unavailable
-            logger.warning(f"Pod deleted for job {pv.k8s_job_name}")
-            await self._handle_pod_deleted(pv, db)
+            logger.warning(f"Pod deleted for job {batch.k8s_job_name}")
+            await self._handle_pod_deleted(batch, db)
             return
 
         pod_name = pod.metadata.name
@@ -261,18 +265,18 @@ class LogManager:
         if await client.is_pod_container_running(pod_name):
             # Still running - resume stream from checkpoint
             logger.info(f"Resuming stream from checkpoint for pod {pod_name}")
-            await self._start_streaming(pv, pod_name, db)
+            await self._start_streaming(batch, pod_name, db)
         else:
             # Container terminated - retrieve remaining logs
             logger.info(f"Container terminated, retrieving remaining logs for pod {pod_name}")
-            await self._retrieve_historical_logs(pv, pod_name, db)
+            await self._retrieve_historical_logs(batch, pod_name, db)
 
     async def finalize_logs(self):
         """Called when job reaches terminal state"""
-        logger.info(f"Finalizing logs for {self.process_id} v{self.version}")
+        logger.info(f"Finalizing logs for batch {self.batch_id}")
 
         async with async_session_maker() as db:
-            pv = await self._get_process_version(db)
+            batch = await self._get_batch(db)
 
             # Stop streaming if active
             if self.stream_task and not self.stream_task.done():
@@ -284,44 +288,44 @@ class LogManager:
                     pass
 
             # Retrieve any remaining logs
-            if not pv.k8s_job_name:
+            if not batch.k8s_job_name:
                 logger.warning(f"No K8s job name for finalization")
-                pv.log_retrieval_state = LogRetrievalState.UNAVAILABLE
+                batch.log_retrieval_state = LogRetrievalState.UNAVAILABLE
                 await db.commit()
                 return
 
-            client = await self._get_k8s_client(pv, db)
-            # End the read transaction (pv fetch + possible cluster SELECT) before the K8s calls
+            client = await self._get_k8s_client(batch, db)
+            # End the read transaction (batch fetch + possible cluster SELECT) before the K8s calls
             # below; the sub-helpers and the COMPLETE-state write re-open and commit as needed.
             await db.commit()
-            pod = await client.get_pod_for_job(pv.k8s_job_name)
+            pod = await client.get_pod_for_job(batch.k8s_job_name)
             if pod:
                 pod_name = pod.metadata.name
                 logger.info(f"Retrieving final logs from pod {pod_name}")
 
                 # Get final logs that came after stream ended
                 await self._retrieve_historical_logs(
-                    pv, pod_name, db,
-                    since_time=pv.log_stream_position
+                    batch, pod_name, db,
+                    since_time=batch.log_stream_position
                 )
 
                 # Get final pod events
-                await self._retrieve_pod_events(pv, pod_name, db)
+                await self._retrieve_pod_events(batch, pod_name, db)
             else:
-                logger.warning(f"Pod not found for job {pv.k8s_job_name}")
-                await self._handle_pod_deleted(pv, db)
+                logger.warning(f"Pod not found for job {batch.k8s_job_name}")
+                await self._handle_pod_deleted(batch, db)
 
-            pv.log_retrieval_state = LogRetrievalState.COMPLETE
+            batch.log_retrieval_state = LogRetrievalState.COMPLETE
             await db.commit()
-            logger.info(f"Log retrieval complete for {self.process_id} v{self.version}")
+            logger.info(f"Log retrieval complete for batch {self.batch_id}")
 
-    async def _retrieve_historical_logs(self, pv: ProcessVersion, pod_name: str, db: AsyncSession, since_time: Optional[str] = None):
+    async def _retrieve_historical_logs(self, batch: Batch, pod_name: str, db: AsyncSession, since_time: Optional[str] = None):
         """Retrieve logs from terminated/stopped container"""
         # Resolve the client (may SELECT the cluster on first use) and set state in one
         # transaction, then commit so nothing is held across the K8s log fetch below. See
         # docs/plans/done/db-pool-commit-before-k8s-io.md.
-        client = await self._get_k8s_client(pv, db)
-        pv.log_retrieval_state = LogRetrievalState.HISTORICAL
+        client = await self._get_k8s_client(batch, db)
+        batch.log_retrieval_state = LogRetrievalState.HISTORICAL
         await db.commit()
 
         logger.info(f"Retrieving historical logs from pod {pod_name}, since_time={since_time}")
@@ -345,7 +349,7 @@ class LogManager:
                     for line in lines:
                         if line.strip():
                             await self._add_log_deduplicated(
-                                pv, db, line, datetime.utcnow()
+                                batch, db, line, datetime.utcnow()
                             )
 
                     await db.commit()
@@ -358,38 +362,38 @@ class LogManager:
 
         # Failed to retrieve
         await self._add_log_deduplicated(
-            pv, db,
+            batch, db,
             "WARNING: Could not retrieve historical logs after 3 attempts",
             datetime.utcnow()
         )
         await db.commit()
         return False
 
-    async def _retrieve_job_events(self, pv: ProcessVersion, db: AsyncSession):
+    async def _retrieve_job_events(self, batch: Batch, db: AsyncSession):
         """Retrieve job-level events (quota, scheduling, etc.)"""
-        if not pv.k8s_job_name:
+        if not batch.k8s_job_name:
             return
 
-        logger.info(f"Retrieving job events for {pv.k8s_job_name}")
-        client = await self._get_k8s_client(pv, db)
+        logger.info(f"Retrieving job events for {batch.k8s_job_name}")
+        client = await self._get_k8s_client(batch, db)
         # End any read transaction (client resolution may SELECT the cluster) before the K8s fetch.
         await db.commit()
-        events = await client.get_job_events(pv.k8s_job_name)
+        events = await client.get_job_events(batch.k8s_job_name)
 
         for event in events:
             event_id = self._event_id(event)
             if event_id not in self.events_retrieved:
                 await self._add_log_deduplicated(
-                    pv, db, f"[JOB EVENT] {event}", datetime.utcnow()
+                    batch, db, f"[JOB EVENT] {event}", datetime.utcnow()
                 )
                 self.events_retrieved.add(event_id)
 
         await db.commit()
 
-    async def _retrieve_pod_events(self, pv: ProcessVersion, pod_name: str, db: AsyncSession):
+    async def _retrieve_pod_events(self, batch: Batch, pod_name: str, db: AsyncSession):
         """Retrieve pod-level events (image pull, container errors, etc.)"""
         logger.info(f"Retrieving pod events for {pod_name}")
-        client = await self._get_k8s_client(pv, db)
+        client = await self._get_k8s_client(batch, db)
         # End any read transaction (client resolution may SELECT the cluster) before the K8s fetch.
         await db.commit()
         events = await client.get_pod_events(pod_name)
@@ -398,32 +402,38 @@ class LogManager:
             event_id = self._event_id(event)
             if event_id not in self.events_retrieved:
                 await self._add_log_deduplicated(
-                    pv, db, f"[POD EVENT] {event}", datetime.utcnow()
+                    batch, db, f"[POD EVENT] {event}", datetime.utcnow()
                 )
                 self.events_retrieved.add(event_id)
 
         await db.commit()
 
-    async def _handle_pod_deleted(self, pv: ProcessVersion, db: AsyncSession):
+    async def _handle_pod_deleted(self, batch: Batch, db: AsyncSession):
         """Handle case where pod was deleted by TTL"""
         await self._add_log_deduplicated(
-            pv, db,
+            batch, db,
             "WARNING: Pod deleted by TTL controller - logs may be incomplete",
             datetime.utcnow()
         )
-        pv.log_retrieval_state = LogRetrievalState.UNAVAILABLE
+        batch.log_retrieval_state = LogRetrievalState.UNAVAILABLE
         await db.commit()
 
-    async def _add_log_deduplicated(self, pv: ProcessVersion, db: AsyncSession, message: str, timestamp: datetime, broadcast: bool = True):
+    async def _add_log_deduplicated(self, batch: Batch, db: AsyncSession, message: str, timestamp: datetime, broadcast: bool = True):
         """Add log with deduplication.
+
+        Logs stay attributed to the batch's version (process_id, version), reached via
+        batch.version.
 
         broadcast=False suppresses the WebSocket fan-out — used by the streaming flush, which
         broadcasts each line live as it arrives and only persists (in batches) at checkpoints.
         """
+        process_id = batch.version.process_id
+        version = batch.version.version
+
         # Check if exact message already exists (within 1 second window)
         stmt = select(ProcessLog).where(
-            ProcessLog.process_id == pv.process_id,
-            ProcessLog.version == pv.version,
+            ProcessLog.process_id == process_id,
+            ProcessLog.version == version,
             ProcessLog.message == message,
             ProcessLog.timestamp >= timestamp - timedelta(seconds=1),
             ProcessLog.timestamp <= timestamp + timedelta(seconds=1)
@@ -438,8 +448,8 @@ class LogManager:
 
         # Add new log
         log_entry = ProcessLog(
-            process_id=pv.process_id,
-            version=pv.version,
+            process_id=process_id,
+            version=version,
             timestamp=timestamp,
             message=message
         )
@@ -448,7 +458,7 @@ class LogManager:
         # Broadcast to WebSocket (existing code)
         if broadcast:
             from backend.services.websocket_service import ws_manager
-            await ws_manager.broadcast_log(pv.process_id, log_entry.to_dict())
+            await ws_manager.broadcast_log(process_id, log_entry.to_dict())
 
     def _event_id(self, event_message: str) -> str:
         """Generate unique ID for event (for deduplication)"""

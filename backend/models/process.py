@@ -202,7 +202,6 @@ class Process(Base):
         """
         from backend.models import User
         from backend.services.storage_service import translate_urls_in_dict, get_storage_base_url
-        from backend.services.log_manager import LogRetrievalState
         from fastapi import HTTPException
 
         # Validate user exists (only existence check — balance checked in background)
@@ -301,10 +300,14 @@ class Process(Base):
             resource_requests=resource_requests,
             deadline_seconds=deadline_seconds,
             k8s_cluster_id=cluster.id,
-            log_retrieval_state=LogRetrievalState.NOT_STARTED,
             # Attribution for the admin stats dashboard — every version records its submitter.
             created_by=user.id,
         )
+        # The single root fragment (1:1:1). It exists from creation so the version's state is
+        # always a roll-up of real fragments, and an early failure in run_task (before any Batch
+        # is launched) has a fragment to mark FAILED. The Batch is created later, in run_task, when
+        # the Job is submitted — log_retrieval_state et al. now live on the Batch, not here.
+        version_obj.fragments = [VersionFragment(part_path="root", state=ProcessState.QUEUED)]
         db.add(version_obj)
 
         await db.commit()
@@ -342,36 +345,27 @@ class ProcessVersion(Base):
     # SET NULL — see Project.created_by.
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 
-    # K8s execution fields
+    # Requested-run fields — these describe the run the user asked for, so they stay on the
+    # version (see docs/plans/parallelization/01... "Resource requests — CONFIRMED: on
+    # ProcessVersion"). The per-run EXECUTION fields (k8s_job_name/namespace, started_at/
+    # completed_at, refresh_token_hash, last_monitored_at and the log_* tracking) moved onto
+    # Batch — one Batch is one pod/Job, and those fields are per-pod.
     resource_requests = Column(JSON, default=lambda: {"cpu": "1000m", "memory": "2Gi", "ephemeral-storage": "10Gi"}, nullable=True)
     deadline_seconds = Column(Integer, default=3600, nullable=True)  # 1 hour default
-    k8s_job_name = Column(String(255), nullable=True)  # Unique by construction (process-{id}-v{version})
-    k8s_namespace = Column(String(255), nullable=True)
-    # Which Cluster this job ran/will run on. NULL on rows created before multi-cluster support —
-    # those are resolved to the bootstrap default cluster by get_cluster_for_process_version().
+    # Which Cluster this version's batch(es) run on. Chosen + validated at submit time, before any
+    # Batch exists (Process.create_queued), so it is a requested-run property kept on the version —
+    # the Batch resolves its cluster from here via get_cluster_for_process_version(). NULL on rows
+    # created before multi-cluster support — resolved to the bootstrap default cluster.
     k8s_cluster_id = Column(String(36), ForeignKey("clusters.id"), nullable=True)
-    started_at = Column(DateTime, nullable=True)
-    completed_at = Column(DateTime, nullable=True)
-
-    # SHA-256 hex of the opaque STORAGE_REFRESH_TOKEN injected into the pod for this job (set only
-    # for credential_strategy=short-lived; see backend/routers/internal.py). Never store the
-    # plaintext token — same hash-and-compare pattern as ApiKey.key_hash.
-    refresh_token_hash = Column(String(255), nullable=True)
-
-    # Monitor liveness heartbeat. monitor_job refreshes this on every loop iteration; the orphan
-    # sweep (resume_orphaned_monitors) treats a non-terminal version whose heartbeat is NULL or
-    # older than settings.monitor_stale_seconds as having no live monitor, and re-attaches one.
-    # See docs/plans/db-monitor-resilience-retry-and-sweep.md.
-    last_monitored_at = Column(DateTime, nullable=True)
-
-    # Log retrieval tracking fields
-    log_retrieval_state = Column(String(50), nullable=True)  # LogRetrievalState values
-    log_last_timestamp = Column(DateTime, nullable=True)  # Last log timestamp retrieved
-    log_stream_position = Column(String(255), nullable=True)  # K8s sinceTime for resume
-    log_checkpoint = Column(JSON, nullable=True)  # Additional checkpoint data
 
     # Relationships
     process = relationship("Process", back_populates="versions")
+    # Execution model (docs/plans/parallelization): a version is realised as one or more
+    # VersionFragments (unit of identity) grouped into one or more Batches (unit of execution =
+    # one k8s Job/pod). In this plan it is always the degenerate 1:1:1 case — one root fragment in
+    # one batch. ProcessVersion.state is a DERIVED roll-up of its fragments (see update_state).
+    fragments = relationship("VersionFragment", back_populates="version", cascade="all, delete-orphan")
+    batches = relationship("Batch", back_populates="version", cascade="all, delete-orphan")
     environment = relationship("Environment", back_populates="process_versions", foreign_keys=[environment_id])
     created_by_user = relationship("User", foreign_keys=[created_by])
     datasets = relationship("Dataset", back_populates="process_version")
@@ -407,14 +401,14 @@ class ProcessVersion(Base):
         mcp-terse-process-tools.md):
 
         - verbose=True (frontend) — the full version dict (unchanged historical shape).
-          Requires self.datasets, self.tags, self.cluster, and self.environment to be
-          eagerly loaded. Use selectinload(ProcessVersion.datasets),
-          selectinload(ProcessVersion.tags), selectinload(ProcessVersion.cluster), and
-          selectinload(ProcessVersion.environment).
+          Requires self.datasets, self.tags, self.cluster, self.environment, and self.batches to
+          be eagerly loaded. Use selectinload(ProcessVersion.datasets),
+          selectinload(ProcessVersion.tags), selectinload(ProcessVersion.cluster),
+          selectinload(ProcessVersion.environment), and selectinload(ProcessVersion.batches).
         - verbose=False (MCP/terse, the default) — a short version-summary row:
           {version, type, state, started_at, completed_at, run_length, has_outputs}.
           No parameters/outputs/dependencies/resource_requests/environment/cluster/tags.
-          Requires only self.datasets (for has_outputs).
+          Requires self.datasets (for has_outputs) and self.batches (for the billing clock).
 
         Logs are never included — use GET /projects/{project_id}/process/{id}/logs.
 
@@ -422,17 +416,23 @@ class ProcessVersion(Base):
         a lazy-load on the process backref, which isn't populated by selectinload(Process.versions)
         and would raise a MissingGreenlet error in async context.
         """
+        # started_at/completed_at (the billing clock) live on the batch now. In this plan there is
+        # exactly one batch; its span is the run length. Requires self.batches to be eagerly
+        # loaded. (Multi-batch run_length — the span across batches — is deferred to plan 04.)
+        batch = self.batches[0] if self.batches else None
+        started_at = batch.started_at if batch else None
+        completed_at = batch.completed_at if batch else None
         run_length = None
-        if self.started_at is not None and self.completed_at is not None:
-            run_length = _iso8601_duration(self.completed_at - self.started_at)
+        if started_at is not None and completed_at is not None:
+            run_length = _iso8601_duration(completed_at - started_at)
 
         if not verbose:
             return {
                 "version": self.version,
                 "type": self.type,
                 "state": self.state.value,
-                "started_at": self.started_at.isoformat() if self.started_at else None,
-                "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+                "started_at": started_at.isoformat() if started_at else None,
+                "completed_at": completed_at.isoformat() if completed_at else None,
                 "run_length": run_length,
                 "has_outputs": bool(self.datasets),
                 "tags": [t.to_dict() for t in self.tags],
@@ -461,8 +461,8 @@ class ProcessVersion(Base):
             # created_at drives the client's incremental-refetch watermark
             # (docs/plans/incremental-process-list-refetch.md).
             "created_at": self.created_at.isoformat() if self.created_at else None,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "started_at": started_at.isoformat() if started_at else None,
+            "completed_at": completed_at.isoformat() if completed_at else None,
             "run_length": run_length,
         }
 
@@ -478,18 +478,69 @@ class ProcessVersion(Base):
         detail.pop("outputs", None)
         return detail
 
-    async def update_state(self, db: AsyncSession, new_state: ProcessState, project_id: str = None):
-        """Update process state and broadcast to all state listeners
+    @staticmethod
+    def _rollup_state(fragment_states) -> ProcessState:
+        """Derive a version's state from its fragments' states.
+
+        - all fragments DONE  → DONE
+        - any FAILED, none still queued/starting/running → FAILED
+        - any RUNNING → RUNNING; else any STARTING → STARTING; else QUEUED
+
+        With a single fragment (this plan's 1:1:1 case) this is identical to that fragment's
+        state — i.e. identical to today's version state. A version with no fragments (should not
+        happen for a live version) is treated as QUEUED.
+        """
+        states = set(fragment_states)
+        if not states:
+            return ProcessState.QUEUED
+        if states == {ProcessState.DONE}:
+            return ProcessState.DONE
+        non_terminal = states & {ProcessState.QUEUED, ProcessState.STARTING, ProcessState.RUNNING}
+        if ProcessState.FAILED in states and not non_terminal:
+            return ProcessState.FAILED
+        if ProcessState.RUNNING in states:
+            return ProcessState.RUNNING
+        if ProcessState.STARTING in states:
+            return ProcessState.STARTING
+        return ProcessState.QUEUED
+
+    async def record_state(self, db: AsyncSession, new_state: ProcessState, project_id: str = None):
+        """Orchestration entry point: set this version's fragment(s) to `new_state`, then roll up.
+
+        In this plan a version has exactly one (root) fragment, so this sets that fragment's state
+        and recomputes the version state through update_state (the single writer of state). It is a
+        near drop-in for the old `update_state(db, new_state, project_id)` — fragments are now the
+        source of truth and the version state is derived from them.
+        """
+        result = await db.execute(
+            select(VersionFragment).where(VersionFragment.process_version_id == self.id)
+        )
+        fragments = result.scalars().all()
+        for fragment in fragments:
+            fragment.state = new_state
+        await self.update_state(db, project_id)
+
+    async def update_state(self, db: AsyncSession, project_id: str = None):
+        """Recompute and persist this version's state from its fragments, then broadcast.
+
+        This is the SINGLE writer of ProcessVersion.state: the value is always derived from the
+        version's fragments (never set directly by orchestration). Invoked from the model layer —
+        VersionFragment.save() / ProcessVersion.record_state() — so the derive-and-persist
+        invariant can't be bypassed at a call site.
 
         Args:
             db: Database session
-            new_state: New process state
             project_id: Optional project_id to avoid lazy loading (pass if available)
         """
         import logging
         from backend.services.websocket_service import ws_manager
 
         logger = logging.getLogger(__name__)
+
+        result = await db.execute(
+            select(VersionFragment.state).where(VersionFragment.process_version_id == self.id)
+        )
+        new_state = ProcessVersion._rollup_state(result.scalars().all())
 
         logger.info(f"Updating process state: {self.process_id} v{self.version} -> {new_state.value}")
         self.state = new_state
@@ -521,15 +572,15 @@ class ProcessVersion(Base):
         await ws_manager.broadcast_log(self.process_id, log_entry.to_dict())
 
     @staticmethod
-    async def monitor_job(process_id: str, version: int):
-        """Monitor K8s job status and update process state accordingly.
+    async def monitor_job(batch_id: str):
+        """Monitor a Batch's K8s job and roll its version's state up accordingly.
 
-        This method uses LogManager for all log retrieval. It can be called both when
-        a job is first created and on backend restart to resume monitoring.
+        Keyed per BATCH — one batch is one k8s Job/pod. Can be called both when a batch's job is
+        first created and on backend restart to resume monitoring. Uses LogManager for all log
+        retrieval.
 
         Args:
-            process_id: Process ID
-            version: Process version number
+            batch_id: Batch id (also the k8s Job name).
         """
         from backend.services.job_orchestrator import get_job_status
         from backend.services.k8s_client import k8s_clients
@@ -540,28 +591,31 @@ class ProcessVersion(Base):
         import logging
 
         logger = logging.getLogger(__name__)
-        logger.info(f"🔍 Monitoring K8s job: {process_id} v{version}")
+        logger.info(f"🔍 Monitoring batch: {batch_id}")
 
         # Initialize log manager
-        log_manager = LogManager(process_id, version)
+        log_manager = LogManager(batch_id)
 
         try:
             async with async_session_maker() as db:
                 from sqlalchemy.orm import selectinload
 
-                # Fetch the process version with relationships loaded
-                stmt = select(ProcessVersion).options(
-                    selectinload(ProcessVersion.datasets),
-                    selectinload(ProcessVersion.process)
-                ).where(
-                    ProcessVersion.process_id == process_id,
-                    ProcessVersion.version == version
-                )
+                # Fetch the batch with its version (datasets, process) and fragments loaded.
+                stmt = select(Batch).options(
+                    selectinload(Batch.version).selectinload(ProcessVersion.datasets),
+                    selectinload(Batch.version).selectinload(ProcessVersion.process),
+                    selectinload(Batch.fragments),
+                ).where(Batch.id == batch_id)
                 result = await db.execute(stmt)
-                process_version = result.scalar_one_or_none()
+                batch = result.scalar_one_or_none()
 
+                if not batch:
+                    logger.error(f"Batch not found: {batch_id}")
+                    return
+
+                process_version = batch.version
                 if not process_version:
-                    logger.error(f"Process version not found: {process_id} v{version}")
+                    logger.error(f"Version not found for batch: {batch_id}")
                     return
 
                 # Skip if already in terminal state
@@ -572,29 +626,29 @@ class ProcessVersion(Base):
                 process = process_version.process
 
                 if not process:
-                    logger.error(f"Process not found: {process_id}")
+                    logger.error(f"Process not found for batch: {batch_id}")
                     return
 
                 # Check if job was already created
-                if not process_version.k8s_job_name:
-                    logger.error(f"No K8s job name found for {process_id} v{version} - cannot monitor")
+                if not batch.k8s_job_name:
+                    logger.error(f"No K8s job name found for batch {batch_id} - cannot monitor")
                     await process_version.add_log_entry(db, "ERROR: No K8s job was created for this process")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
-                job_name = process_version.k8s_job_name
+                job_name = batch.k8s_job_name
                 cluster = await get_cluster_for_process_version(db, process_version)
                 k8s_client = k8s_clients.get(cluster)
 
-                # Heartbeat: claim this version as monitored before any long-running K8s I/O, so the
+                # Heartbeat: claim this batch as monitored before any long-running K8s I/O, so the
                 # orphan sweep doesn't see a NULL/stale heartbeat and double-attach. Refreshed in the
                 # wait/watch loops below. See docs/plans/db-monitor-resilience-retry-and-sweep.md.
-                process_version.last_monitored_at = datetime.utcnow()
+                batch.last_monitored_at = datetime.utcnow()
 
                 # End the preamble read transaction before the first blocking K8s call so the
                 # pooled connection isn't parked idle-in-transaction across it (see
                 # docs/plans/done/db-pool-commit-before-k8s-io.md). commit() (not rollback()) keeps the
-                # already-loaded process/process_version readable under expire_on_commit=False.
+                # already-loaded process/process_version/batch readable under expire_on_commit=False.
                 await db.commit()
 
                 # Check current job status immediately
@@ -608,7 +662,7 @@ class ProcessVersion(Base):
                         # failing (this is one of the 11-06 "completed-but-unrecorded" cases).
                         logger.warning(f"Job {job_name} not found (deleted by TTL)")
                         await ProcessVersion._resolve_ttl_404(
-                            process_version, process, job_name, db, logger, log_manager, k8s_client
+                            batch, process_version, process, job_name, db, logger, log_manager, k8s_client
                         )
                         return
                     else:
@@ -619,7 +673,7 @@ class ProcessVersion(Base):
                     logger.info(f"Job already completed with status: {current_status}")
                     await log_manager.finalize_logs()
                     await ProcessVersion._handle_job_completion(
-                        process_version, process, job_name, current_status, db, logger, k8s_client
+                        batch, process_version, process, job_name, current_status, db, logger, k8s_client
                     )
                     return
 
@@ -628,11 +682,13 @@ class ProcessVersion(Base):
                 if process_version.state in [ProcessState.QUEUED, ProcessState.STARTING]:
                     logger.info(f"Job is queued/starting, waiting for pod to start")
                     pod_name = await ProcessVersion._wait_for_pod(
-                        process_version, process, job_name, db, logger, log_manager, k8s_client
+                        batch, process_version, process, job_name, db, logger, log_manager, k8s_client
                     )
 
-                    # Refresh process version state
+                    # Refresh version + batch state (both were written during the wait, some from
+                    # LogManager's own session — refresh picks up the committed values).
                     await db.refresh(process_version)
+                    await db.refresh(batch)
 
                     # The refresh re-opened a read transaction; end it before the next K8s call.
                     await db.commit()
@@ -644,7 +700,7 @@ class ProcessVersion(Base):
                             logger.info(f"Job completed during wait with status: {final_status}")
                             await log_manager.finalize_logs()
                             await ProcessVersion._handle_job_completion(
-                                process_version, process, job_name, final_status, db, logger, k8s_client
+                                batch, process_version, process, job_name, final_status, db, logger, k8s_client
                             )
                             return
 
@@ -657,7 +713,7 @@ class ProcessVersion(Base):
                     logger.info(f"Job is running, watching for completion")
 
                     # If not already retrieving logs (e.g., on restart), start now
-                    if process_version.log_retrieval_state not in ["streaming", "complete"]:
+                    if batch.log_retrieval_state not in ["streaming", "complete"]:
                         await log_manager.start_retrieval()
 
                     # Use a bounded timeout so the watch never silently expires and leaves
@@ -674,7 +730,7 @@ class ProcessVersion(Base):
                         # blocks up to its 300s timeout, so this is the coarsest heartbeat cadence —
                         # settings.monitor_stale_seconds (900s) is sized to stay well above it. The
                         # commit ends the transaction before the watch (no SQL may be open across it).
-                        process_version.last_monitored_at = datetime.utcnow()
+                        batch.last_monitored_at = datetime.utcnow()
                         await db.commit()
 
                         final_status = None
@@ -690,7 +746,7 @@ class ProcessVersion(Base):
                         if final_status:
                             await log_manager.finalize_logs()
                             await ProcessVersion._handle_job_completion(
-                                process_version, process, job_name, final_status, db, logger, k8s_client
+                                batch, process_version, process, job_name, final_status, db, logger, k8s_client
                             )
                             break
 
@@ -701,7 +757,7 @@ class ProcessVersion(Base):
                             if e.status == 404:
                                 logger.warning(f"Job {job_name} not found during poll (deleted by TTL)")
                                 await ProcessVersion._resolve_ttl_404(
-                                    process_version, process, job_name, db, logger, log_manager, k8s_client
+                                    batch, process_version, process, job_name, db, logger, log_manager, k8s_client
                                 )
                                 break
                             raise
@@ -709,7 +765,7 @@ class ProcessVersion(Base):
                         if polled_status in ["succeeded", "failed"]:
                             await log_manager.finalize_logs()
                             await ProcessVersion._handle_job_completion(
-                                process_version, process, job_name, polled_status, db, logger, k8s_client
+                                batch, process_version, process, job_name, polled_status, db, logger, k8s_client
                             )
                             break
 
@@ -726,7 +782,7 @@ class ProcessVersion(Base):
             # outcome. See docs/plans/db-monitor-resilience-retry-and-sweep.md.
             logger.error(
                 f"❌ Job monitoring error (state left untouched; sweep will re-attach): "
-                f"{process_id} v{version} - {str(e)}",
+                f"batch {batch_id} - {str(e)}",
                 exc_info=True,
             )
             try:
@@ -741,15 +797,16 @@ class ProcessVersion(Base):
         Called once at startup (respect_heartbeat=False) and then periodically (respect_heartbeat=
         True). See docs/plans/db-monitor-resilience-retry-and-sweep.md.
 
-        Recover: find non-terminal versions with no live monitor and start a fresh monitor_job for
-        each. monitor_job is self-reconciling — it re-checks K8s (including the TTL-404-marker path),
-        so even a version whose Job already finished resolves to DONE/FAILED instead of stranding.
+        Recover: find batches of non-terminal versions with no live monitor and start a fresh
+        monitor_job for each. monitor_job is self-reconciling — it re-checks K8s (including the
+        TTL-404-marker path), so even a batch whose Job already finished resolves the version to
+        DONE/FAILED instead of stranding.
 
-        Reap: list live K8s Jobs per cluster; any whose version is already terminal and has no live
-        monitor is a leftover (failed inline reap, or a crash-before-delete race) — delete it to
-        release the pod + Kueue Workload.
+        Reap: list live K8s Jobs per cluster; any whose batch's version is already terminal and
+        which has no live monitor is a leftover (failed inline reap, or a crash-before-delete race)
+        — delete it to release the pod + Kueue Workload.
 
-        Liveness is read from the last_monitored_at heartbeat: NULL or older than
+        Liveness is read from the batch's last_monitored_at heartbeat: NULL or older than
         settings.monitor_stale_seconds means "no live monitor". On startup the heartbeats left by
         now-dead monitors may still look recent, so respect_heartbeat=False ignores them (this fresh
         process has no monitors yet) and recovers/reaps unconditionally.
@@ -765,29 +822,32 @@ class ProcessVersion(Base):
         stale_before = datetime.utcnow() - timedelta(seconds=settings.monitor_stale_seconds)
         non_terminal = [ProcessState.QUEUED, ProcessState.STARTING, ProcessState.RUNNING]
 
-        # --- Recover: re-attach monitors to orphaned non-terminal versions ---
+        # --- Recover: re-attach monitors to orphaned batches of non-terminal versions ---
         async with async_session_maker() as db:
             conds = [ProcessVersion.state.in_(non_terminal)]
             if respect_heartbeat:
-                # Only versions whose Job already exists — skip ones still in run_task's pre-job
+                # Only batches whose Job already exists — skip ones still in run_task's pre-job
                 # setup (no k8s_job_name yet), which run_task is actively driving. And only those
                 # whose monitor is dead/stale (NULL heartbeat = never monitored, or heartbeat old).
-                conds.append(ProcessVersion.k8s_job_name.isnot(None))
-                conds.append(or_(ProcessVersion.last_monitored_at.is_(None),
-                                 ProcessVersion.last_monitored_at < stale_before))
-            orphaned = (await db.execute(select(ProcessVersion).where(*conds))).scalars().all()
+                conds.append(Batch.k8s_job_name.isnot(None))
+                conds.append(or_(Batch.last_monitored_at.is_(None),
+                                 Batch.last_monitored_at < stale_before))
+            orphaned = (await db.execute(
+                select(Batch).join(ProcessVersion, Batch.process_version_id == ProcessVersion.id)
+                .where(*conds)
+            )).scalars().all()
 
-            orphan_keys = []
-            for pv in orphaned:
-                logger.info(f"Re-attaching monitor: {pv.process_id} v{pv.version} (state={pv.state.value})")
+            orphan_batch_ids = []
+            for batch in orphaned:
+                logger.info(f"Re-attaching monitor: batch {batch.id} (job={batch.k8s_job_name})")
                 # Claim it (write a fresh heartbeat) before spawning, so a concurrent/next sweep
                 # doesn't double-attach in the window before the new monitor's own first heartbeat.
-                pv.last_monitored_at = datetime.utcnow()
-                orphan_keys.append((pv.process_id, pv.version))
+                batch.last_monitored_at = datetime.utcnow()
+                orphan_batch_ids.append(batch.id)
             await db.commit()
 
-        for process_id, version in orphan_keys:
-            asyncio.create_task(ProcessVersion.monitor_job(process_id, version))
+        for batch_id in orphan_batch_ids:
+            asyncio.create_task(ProcessVersion.monitor_job(batch_id))
 
         # --- Reap: delete terminal-but-live Jobs across all active clusters ---
         async with async_session_maker() as db:
@@ -806,20 +866,21 @@ class ProcessVersion(Base):
                 if not job_names:
                     continue
 
-                terminal = (await db.execute(select(ProcessVersion).where(
-                    ProcessVersion.k8s_job_name.in_(job_names),
-                    ProcessVersion.state.in_([ProcessState.DONE, ProcessState.FAILED]),
-                ))).scalars().all()
+                terminal = (await db.execute(
+                    select(Batch).join(ProcessVersion, Batch.process_version_id == ProcessVersion.id)
+                    .where(
+                        Batch.k8s_job_name.in_(job_names),
+                        ProcessVersion.state.in_([ProcessState.DONE, ProcessState.FAILED]),
+                    )
+                )).scalars().all()
 
-                for pv in terminal:
+                for batch in terminal:
                     # If a monitor is still live (recent heartbeat), it will reap inline on
                     # completion — leave it. Only reap genuinely unmonitored leftovers.
-                    if respect_heartbeat and pv.last_monitored_at and pv.last_monitored_at >= stale_before:
+                    if respect_heartbeat and batch.last_monitored_at and batch.last_monitored_at >= stale_before:
                         continue
-                    logger.info(
-                        f"Reaping terminal-but-live job {pv.k8s_job_name} "
-                        f"(v{pv.version}, {pv.state.value})")
-                    await ProcessVersion._reap_job(kc, pv.k8s_job_name, logger)
+                    logger.info(f"Reaping terminal-but-live job {batch.k8s_job_name} (batch {batch.id})")
+                    await ProcessVersion._reap_job(kc, batch.k8s_job_name, logger)
 
     @staticmethod
     async def _completion_marker_present(db: AsyncSession, process: "Process", version: int) -> bool:
@@ -845,7 +906,7 @@ class ProcessVersion(Base):
         return fs.exists(marker_url.split('://', 1)[1])
 
     @staticmethod
-    async def _resolve_ttl_404(process_version: "ProcessVersion", process: "Process", job_name: str,
+    async def _resolve_ttl_404(batch: "Batch", process_version: "ProcessVersion", process: "Process", job_name: str,
                                db: AsyncSession, logger, log_manager, k8s_client):
         """Resolve a job whose K8s Job vanished (TTL-reaped before we witnessed its status).
 
@@ -862,13 +923,13 @@ class ProcessVersion(Base):
                 db, "Job was cleaned up by Kubernetes TTL controller after completing successfully; "
                     "recovering outputs from storage")
             await ProcessVersion._handle_job_completion(
-                process_version, process, job_name, "succeeded", db, logger, k8s_client
+                batch, process_version, process, job_name, "succeeded", db, logger, k8s_client
             )
         else:
             logger.warning(f"Job {job_name} TTL-reaped with no completion marker → FAILED")
             await process_version.add_log_entry(
                 db, "Job was cleaned up by Kubernetes TTL controller (no completion marker found)")
-            await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+            await process_version.record_state(db, ProcessState.FAILED, process.project_id)
 
     @staticmethod
     async def _reap_job(k8s_client, job_name: str, logger):
@@ -894,10 +955,11 @@ class ProcessVersion(Base):
             logger.warning(f"Could not reap K8s job {job_name}: {e}")
 
     @staticmethod
-    async def _wait_for_pod(process_version: "ProcessVersion", process: "Process", job_name: str, db: AsyncSession, logger, log_manager, k8s_client):
+    async def _wait_for_pod(batch: "Batch", process_version: "ProcessVersion", process: "Process", job_name: str, db: AsyncSession, logger, log_manager, k8s_client):
         """Wait for pod to start and transition to RUNNING state.
 
-        Uses LogManager for all log and event retrieval.
+        Uses LogManager for all log and event retrieval. The billing clock (started_at) and the
+        monitor heartbeat (last_monitored_at) live on the batch.
 
         Args:
             log_manager: LogManager instance for event/log retrieval
@@ -925,8 +987,8 @@ class ProcessVersion(Base):
                 pod_name = pod.metadata.name
 
                 # Retrieve job and pod events early
-                await log_manager._retrieve_job_events(process_version, db)
-                await log_manager._retrieve_pod_events(process_version, pod_name, db)
+                await log_manager._retrieve_job_events(batch, db)
+                await log_manager._retrieve_pod_events(batch, pod_name, db)
 
                 # Check for pod-level errors (before container runs)
                 has_error, error_msg = await k8s_client.get_pod_error_status(pod_name)
@@ -938,9 +1000,9 @@ class ProcessVersion(Base):
                     # The error_msg only contains Kubernetes metadata (exit code, reason)
                     # but not the actual stdout/stderr from the container
                     logger.info(f"Retrieving container logs for failed pod {pod_name}")
-                    await log_manager._retrieve_historical_logs(process_version, pod_name, db)
+                    await log_manager._retrieve_historical_logs(batch, pod_name, db)
 
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     # Terminal state set with the Job likely still present → reap it inline to free
                     # the pod + Kueue Workload immediately (the pod has already failed, backoff_limit=0).
                     await ProcessVersion._reap_job(k8s_client, job_name, logger)
@@ -949,15 +1011,15 @@ class ProcessVersion(Base):
                 # Pod exists with no pod-level error: it's coming up (scheduled / pulling image /
                 # ContainerCreating) but its container isn't running yet. Move to STARTING and start
                 # the billing clock here (from when the pod started coming up, not from submission).
-                # Guarded so a re-observation doesn't reset the timestamp.
+                # Guarded so a re-observation doesn't reset the timestamp. The clock lives on the batch.
                 if process_version.state == ProcessState.QUEUED:
-                    if not process_version.started_at:
-                        process_version.started_at = datetime.utcnow()
-                    await process_version.update_state(db, ProcessState.STARTING, process.project_id)
+                    if not batch.started_at:
+                        batch.started_at = datetime.utcnow()
+                    await process_version.record_state(db, ProcessState.STARTING, process.project_id)
 
                 # Check if container is running
                 if await k8s_client.is_pod_container_running(pod_name):
-                    await process_version.update_state(db, ProcessState.RUNNING, process.project_id)
+                    await process_version.record_state(db, ProcessState.RUNNING, process.project_id)
                     await process_version.add_log_entry(db, f"Pod {pod_name} started")
                     return pod_name
             else:
@@ -968,9 +1030,9 @@ class ProcessVersion(Base):
                     await process_version.add_log_entry(db, f"ERROR: {job_error_msg}")
 
                     # Retrieve job events
-                    await log_manager._retrieve_job_events(process_version, db)
+                    await log_manager._retrieve_job_events(batch, db)
 
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     # Reap the failed Job inline (frees its Kueue Workload immediately).
                     await ProcessVersion._reap_job(k8s_client, job_name, logger)
                     return None
@@ -986,10 +1048,10 @@ class ProcessVersion(Base):
                 last_status_log_time = current_time
 
             # Heartbeat for the orphan sweep (refreshed every poll while waiting for the pod).
-            process_version.last_monitored_at = datetime.utcnow()
+            batch.last_monitored_at = datetime.utcnow()
 
             # No DB transaction may be parked across the poll interval. The status-check and
-            # event-retrieval helpers above (add_log_entry / update_state / _retrieve_* ) each
+            # event-retrieval helpers above (add_log_entry / record_state / _retrieve_* ) each
             # commit, so this also guarantees a clean slate for the next iteration's K8s calls.
             await db.commit()
             await asyncio.sleep(5)
@@ -997,6 +1059,7 @@ class ProcessVersion(Base):
 
     @staticmethod
     async def _handle_job_completion(
+        batch: "Batch",
         process_version: "ProcessVersion",
         process: "Process",
         job_name: str,
@@ -1008,7 +1071,8 @@ class ProcessVersion(Base):
         """Handle job completion (success or failure).
 
         NOTE: Log retrieval is handled by LogManager before this is called.
-        This method only handles costs, transactions, outputs, and state updates.
+        This method only handles costs, transactions, outputs, and state updates. The billing
+        clock (started_at/completed_at) lives on the batch.
 
         Args:
             k8s_client: K8sClient for the cluster this job was launched on
@@ -1016,12 +1080,12 @@ class ProcessVersion(Base):
         from sqlalchemy.orm import selectinload
 
         # Set completed_at if not already set
-        if not process_version.completed_at:
-            process_version.completed_at = datetime.utcnow()
+        if not batch.completed_at:
+            batch.completed_at = datetime.utcnow()
 
         # Calculate runtime
-        if process_version.started_at:
-            runtime_seconds = (process_version.completed_at - process_version.started_at).total_seconds()
+        if batch.started_at:
+            runtime_seconds = (batch.completed_at - batch.started_at).total_seconds()
         else:
             runtime_seconds = 0
 
@@ -1060,12 +1124,12 @@ class ProcessVersion(Base):
             result = await db.execute(stmt)
             process_version = result.scalar_one()
 
-            await process_version.update_state(db, ProcessState.DONE, process.project_id)
+            await process_version.record_state(db, ProcessState.DONE, process.project_id)
             logger.info(f"✅ Process completed: {process_version.process_id} v{process_version.version}")
 
         else:  # failed
             await process_version.add_log_entry(db, f"Process failed after {runtime_seconds:.1f}s")
-            await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+            await process_version.record_state(db, ProcessState.FAILED, process.project_id)
             logger.error(f"❌ Process failed: {process_version.process_id} v{process_version.version}")
 
         # Reap the finished Job inline (both success and failure). Its pod has already exited, and
@@ -1093,9 +1157,11 @@ class ProcessVersion(Base):
                 from backend.models import Dataset, Environment, User
                 from backend.config import settings
 
-                # Fetch process version
+                # Fetch process version (with its fragments, so the single root fragment can be
+                # bound to the batch we launch below).
                 stmt = select(ProcessVersion).options(
-                    selectinload(ProcessVersion.datasets)
+                    selectinload(ProcessVersion.datasets),
+                    selectinload(ProcessVersion.fragments),
                 ).where(
                     ProcessVersion.process_id == self.process_id,
                     ProcessVersion.version == self.version
@@ -1123,7 +1189,7 @@ class ProcessVersion(Base):
 
                 if not user:
                     await process_version.add_log_entry(db, "ERROR: User not found")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
                 from backend.hooks import hooks
@@ -1132,12 +1198,12 @@ class ProcessVersion(Base):
                     await hooks.run_async.job_pre_run(db, user, process, process_version)
                 except UserError as e:
                     await process_version.add_log_entry(db, f"ERROR: {e}")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
                 except Exception as e:
                     logger.error(f"Unexpected error in job_pre_run hook: {e}", exc_info=True)
                     await process_version.add_log_entry(db, f"Internal error in job_pre_run: {e}")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
                 # --- Resolve cluster for this job ---
@@ -1160,6 +1226,24 @@ class ProcessVersion(Base):
                 from backend.services.websocket_service import ws_manager
                 await ws_manager.broadcast_state({"refetch": True})
 
+                # --- Create the single Batch (1:1:1) that will run this version ---
+                # Its UUID is used verbatim as the k8s Job name (set after create_job below). The
+                # batch owns the per-run execution/billing/log fields; it is created now so the
+                # short-lived refresh_token_hash below can be stored on it, and its id is the Job
+                # name passed to create_job. The single root fragment binds to it.
+                from backend.services.log_manager import LogRetrievalState
+                batch = Batch(
+                    id=str(uuid.uuid4()),
+                    process_version_id=process_version.id,
+                    batch_index=0,
+                    k8s_namespace=cluster.namespace,
+                    log_retrieval_state=LogRetrievalState.NOT_STARTED,
+                )
+                db.add(batch)
+                for fragment in process_version.fragments:
+                    fragment.batch_id = batch.id
+                await db.commit()
+
                 # --- Ensure storage credentials are ready before job launch ---
                 from backend.services.storage_credentials import ensure_ready, get_strategy
                 from backend.services.storage_protocols import get_protocol_handler
@@ -1170,7 +1254,7 @@ class ProcessVersion(Base):
                 project = result.scalar_one_or_none()
                 if not project or not project.storage_backend_id:
                     await process_version.add_log_entry(db, "ERROR: Project has no storage backend assigned")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
                 # Persist the resolved dependencies and end the read transaction before the storage
                 # provisioning wait inside ensure_ready, so the connection isn't held across it.
@@ -1182,7 +1266,7 @@ class ProcessVersion(Base):
                 storage_backend = result.scalar_one_or_none()
                 if not storage_backend:
                     await process_version.add_log_entry(db, "ERROR: Storage backend not found")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
                 # --- Resolve the project's storage addressing via its StorageBackend's handler ---
@@ -1213,7 +1297,7 @@ class ProcessVersion(Base):
                     job_expires_at = mint_result["expires_at"]
 
                     refresh_token = secrets.token_urlsafe(32)
-                    process_version.refresh_token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+                    batch.refresh_token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
                 else:
                     project_scoped_creds = {
                         "access_key": project.storage_access_key,
@@ -1236,7 +1320,7 @@ class ProcessVersion(Base):
                 registry_backend = result.scalars().first()
                 if not registry_backend:
                     await process_version.add_log_entry(db, "ERROR: No active registry backend configured")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
                 registry_handler = get_registry_protocol_handler(registry_backend.protocol)
@@ -1254,7 +1338,7 @@ class ProcessVersion(Base):
 
                 if not environment:
                     await process_version.add_log_entry(db, "ERROR: Environment not found")
-                    await process_version.update_state(db, ProcessState.FAILED, process.project_id)
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
                     return
 
                 # NOTE: started_at (the billing clock) is set at the STARTING transition in
@@ -1262,11 +1346,15 @@ class ProcessVersion(Base):
                 # queue-wait time is not billed. A job that fails before any pod exists keeps
                 # started_at=None → runtime_seconds=0 (see _handle_job_completion).
                 #
-                # End the transaction before the (K8s-only, no-db) job creation so the connection
-                # is free during it; the k8s_job_name/namespace write below re-opens and commits.
+                # The Job name is the batch's UUID; identity goes in k8s labels/annotations, not
+                # the name. End the transaction before the (K8s-only, no-db) job creation so the
+                # connection is free during it; the k8s_job_name/namespace write below re-opens
+                # and commits.
                 await db.commit()
                 job_name = await create_job(
                     docker_image=environment.docker_image,
+                    batch_id=batch.id,
+                    batch_index=batch.batch_index,
                     process_id=process_version.process_id,
                     version=process_version.version,
                     process_type=process_version.type,
@@ -1274,6 +1362,8 @@ class ProcessVersion(Base):
                     resource_requests=process_version.resource_requests,
                     deadline_seconds=process_version.deadline_seconds,
                     project_id=process.project_id,
+                    project_name=project.name,
+                    process_name=process.name,
                     cluster=cluster,
                     storage_base=storage_base,
                     storage_kwargs=storage_kwargs,
@@ -1282,15 +1372,17 @@ class ProcessVersion(Base):
                     expires_at=job_expires_at,
                     refresh_token=refresh_token
                 )
-                process_version.k8s_job_name = job_name
-                process_version.k8s_namespace = cluster.namespace
+                batch.k8s_job_name = job_name
+                batch.k8s_namespace = cluster.namespace
                 await db.commit()
 
                 logger.info(f"▶️ K8s job created: {job_name}")
-                await process_version.add_log_entry(db, f"K8s job created: {process_version.k8s_namespace}.{process_version.k8s_job_name}")
+                await process_version.add_log_entry(db, f"K8s job created: {batch.k8s_namespace}.{batch.k8s_job_name}")
+
+                batch_id = batch.id
 
             # Delegate monitoring to monitor_job (resumable on backend restart)
-            await ProcessVersion.monitor_job(self.process_id, self.version)
+            await ProcessVersion.monitor_job(batch_id)
 
         except Exception as e:
             logger.error(f"❌ Process task error: {self.process_id} v{self.version} - {str(e)}", exc_info=True)
@@ -1307,7 +1399,7 @@ class ProcessVersion(Base):
                     if process_version:
                         await process_version.add_log_entry(db, f"Error: {str(e)}")
                         project_id = process_version.process.project_id if process_version.process else None
-                        await process_version.update_state(db, ProcessState.FAILED, project_id)
+                        await process_version.record_state(db, ProcessState.FAILED, project_id)
             except Exception as inner_e:
                 logger.error(f"Failed to update process state after task error: {inner_e}", exc_info=True)
 
@@ -1542,6 +1634,91 @@ class ProcessVersion(Base):
             await process_version.add_log_entry(db, "=== End of traceback ===")
             # Continue without failing the whole process
             pass
+
+
+class Batch(Base):
+    """A unit of execution: exactly one Kubernetes Job / pod.
+
+    In this plan every version has exactly one batch (batch_index=0) running its single root
+    fragment — the degenerate 1:1:1 case (one version → one fragment → one batch → one Job). The
+    per-run execution/billing/log fields that used to live on ProcessVersion live here, because a
+    batch is one pod and logs are per-pod. The batch's UUID (`id`) is used verbatim as the
+    Kubernetes Job name (`k8s_job_name`); identity goes in k8s labels/annotations, not the name
+    (see services/job_orchestrator.py).
+    """
+    __tablename__ = "batches"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=False, index=True)
+    batch_index = Column(Integer, nullable=False, default=0)
+
+    # k8s_job_name == this batch's `id` (the UUID is used verbatim as the Job name). Kept as its
+    # own column so the many readers that key by Job name (log retrieval, the Kueue queue view,
+    # the orphan sweep/reap) read it directly.
+    k8s_job_name = Column(String(255), nullable=True)
+    k8s_namespace = Column(String(255), nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    # SHA-256 hex of the opaque STORAGE_REFRESH_TOKEN injected into this batch's pod (set only for
+    # credential_strategy=short-lived; see backend/routers/internal.py). Never store the plaintext
+    # token — same hash-and-compare pattern as ApiKey.key_hash.
+    refresh_token_hash = Column(String(255), nullable=True)
+
+    # Monitor liveness heartbeat. monitor_job refreshes this on every loop iteration; the orphan
+    # sweep (resume_orphaned_monitors) treats a batch of a non-terminal version whose heartbeat is
+    # NULL or older than settings.monitor_stale_seconds as having no live monitor, and re-attaches
+    # one. See docs/plans/db-monitor-resilience-retry-and-sweep.md.
+    last_monitored_at = Column(DateTime, nullable=True)
+
+    # Log retrieval tracking fields (per-pod)
+    log_retrieval_state = Column(String(50), nullable=True)  # LogRetrievalState values
+    log_last_timestamp = Column(DateTime, nullable=True)  # Last log timestamp retrieved
+    log_stream_position = Column(String(255), nullable=True)  # K8s sinceTime for resume
+    log_checkpoint = Column(JSON, nullable=True)  # Additional checkpoint data
+
+    version = relationship("ProcessVersion", back_populates="batches")
+    fragments = relationship("VersionFragment", back_populates="batch", foreign_keys="VersionFragment.batch_id")
+
+    __table_args__ = (
+        UniqueConstraint('process_version_id', 'batch_index', name='uq_batch_version_index'),
+    )
+
+
+class VersionFragment(Base):
+    """A unit of identity within a version, addressed by (process_version_id, part_path).
+
+    In this plan `part_path` is always the sentinel `root` — one root fragment per version (the
+    whole-dataset, non-fragmented case). The fragment carries its addressing, its derived `state`,
+    and a link to the `Batch` it bound to. Content-key / store-location columns are NOT here — they
+    land in subplan 05 (fragment reuse). A fragment's state is the frozen outcome of the attempt it
+    bound to; ProcessVersion.state is rolled up from the version's fragments (see
+    ProcessVersion.update_state).
+    """
+    __tablename__ = "version_fragments"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=False, index=True)
+    part_path = Column(String(255), nullable=False, default="root")
+    state = Column(Enum(ProcessState), default=ProcessState.QUEUED, nullable=False)
+    # The batch this fragment bound to. Nullable: a fragment that fails before any batch is
+    # launched (e.g. a balance-check rejection) binds to no batch. In this plan it is otherwise
+    # always the single batch. ondelete SET NULL so reaping/history never orphans the fragment row.
+    batch_id = Column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    version = relationship("ProcessVersion", back_populates="fragments")
+    batch = relationship("Batch", back_populates="fragments", foreign_keys=[batch_id])
+
+    async def save(self, db: AsyncSession, project_id: str = None):
+        """Persist this fragment and roll its version's state up.
+
+        The ONLY path that changes a fragment's state must go through here so that
+        ProcessVersion.update_state (the single writer of ProcessVersion.state) is always
+        invoked from the model layer — the roll-up invariant can't be forgotten at a call site.
+        Requires self.version to be loaded (or will be resolved by update_state's own query).
+        """
+        db.add(self)
+        await self.version.update_state(db, project_id)
 
 
 class ProcessLog(Base):

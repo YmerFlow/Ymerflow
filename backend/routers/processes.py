@@ -172,6 +172,7 @@ async def list_processes(
         selectinload(versions_rel).selectinload(ProcessVersion.tags),
         selectinload(versions_rel).selectinload(ProcessVersion.cluster),
         selectinload(versions_rel).selectinload(ProcessVersion.environment),
+        selectinload(versions_rel).selectinload(ProcessVersion.batches),
     ).where(*conds)
 
     result = await db.execute(stmt)
@@ -219,6 +220,7 @@ async def get_process(
         selectinload(Process.versions).selectinload(ProcessVersion.tags),
         selectinload(Process.versions).selectinload(ProcessVersion.cluster),
         selectinload(Process.versions).selectinload(ProcessVersion.environment),
+        selectinload(Process.versions).selectinload(ProcessVersion.batches),
     ).where(Process.id == process_id)
     result = await db.execute(stmt)
     process = result.scalar_one_or_none()
@@ -249,6 +251,7 @@ async def _load_process_version(
         selectinload(ProcessVersion.tags),
         selectinload(ProcessVersion.cluster),
         selectinload(ProcessVersion.environment),
+        selectinload(ProcessVersion.batches),
     ).where(ProcessVersion.process_id == process_id)
     if version is not None:
         stmt = stmt.where(ProcessVersion.version == version)
@@ -488,7 +491,8 @@ async def cancel_process_version(
     Has no effect and returns 409 if the version is already in a terminal state (done/failed).
     """
     stmt = select(ProcessVersion).options(
-        selectinload(ProcessVersion.process)
+        selectinload(ProcessVersion.process),
+        selectinload(ProcessVersion.batches),
     ).where(
         ProcessVersion.process_id == process_id,
         ProcessVersion.version == version
@@ -507,30 +511,34 @@ async def cancel_process_version(
     if version_obj.state not in (ProcessState.QUEUED, ProcessState.STARTING, ProcessState.RUNNING):
         raise HTTPException(status_code=409, detail=f"Process version is already in terminal state: {version_obj.state.value}")
 
-    if version_obj.k8s_job_name:
+    # Cancel every batch's Job (one batch in this plan; the loop generalises to the P batches of
+    # plan 04). Linked/attached fragments own no Job and need no teardown.
+    batch_jobs = [b.k8s_job_name for b in version_obj.batches if b.k8s_job_name]
+    if batch_jobs:
         from backend.services.k8s_client import k8s_clients
         from backend.models.cluster import get_cluster_for_process_version
         try:
             cluster = await get_cluster_for_process_version(db, version_obj)
             kc = k8s_clients.get(cluster)
-            # Hard-kill the running pod (grace period 0) so it stops consuming
-            # CPU/memory immediately rather than draining slowly.
-            pod = await kc.get_pod_for_job(version_obj.k8s_job_name)
-            if pod:
-                await kc.delete_pod(pod.metadata.name, grace_period_seconds=0)
-            # Delete the job with cascade propagation so the pod and the Kueue
-            # Workload (which holds the queue quota) are garbage-collected instead
-            # of being orphaned and blocking the next version's admission.
-            await kc.delete_job(version_obj.k8s_job_name)
+            for job_name in batch_jobs:
+                # Hard-kill the running pod (grace period 0) so it stops consuming
+                # CPU/memory immediately rather than draining slowly.
+                pod = await kc.get_pod_for_job(job_name)
+                if pod:
+                    await kc.delete_pod(pod.metadata.name, grace_period_seconds=0)
+                # Delete the job with cascade propagation so the pod and the Kueue
+                # Workload (which holds the queue quota) are garbage-collected instead
+                # of being orphaned and blocking the next version's admission.
+                await kc.delete_job(job_name)
         except Exception as e:
             # Best-effort cleanup — the version is still marked FAILED below even if the
             # cluster is unreachable (e.g. retired/torn down), but surface the failure
             # instead of silently swallowing it (see CLAUDE.md "Never swallow errors").
-            logger.warning(f"Could not delete K8s job {version_obj.k8s_job_name} on cancel: {e}")
+            logger.warning(f"Could not delete K8s job(s) {batch_jobs} on cancel: {e}")
             await version_obj.add_log_entry(db, f"WARNING: Could not delete cluster job (cluster may be unreachable): {e}")
 
     await version_obj.add_log_entry(db, "Process cancelled by user")
-    await version_obj.update_state(db, ProcessState.FAILED, process.project_id)
+    await version_obj.record_state(db, ProcessState.FAILED, process.project_id)
 
     return {"status": "cancelled"}
 

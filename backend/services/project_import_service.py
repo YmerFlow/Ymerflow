@@ -198,6 +198,17 @@ async def _do_import(db, import_row: ProjectImport, manifest: dict, zf: zipfile.
             db.add(version_row)
             await db.flush()  # need version_row.id for datasets/tag links below
 
+            # Every version carries its single root fragment so reads are uniform (state is a
+            # roll-up of fragments). Imported versions are terminal (done/failed from the export),
+            # so the fragment takes the version's state and binds to no batch — exports never
+            # carried the per-pod execution/log fields, so there is nothing to restore onto a batch.
+            from backend.models.process import VersionFragment
+            db.add(VersionFragment(
+                process_version_id=version_row.id,
+                part_path="root",
+                state=ProcessState(version["state"]),
+            ))
+
             for src_tag_id in version.get("tags", []):
                 new_tag_id = tag_id_map.get(src_tag_id)
                 if new_tag_id is None:

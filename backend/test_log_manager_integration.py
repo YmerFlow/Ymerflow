@@ -5,7 +5,7 @@ This verifies imports and basic functionality without database access.
 """
 
 from backend.services.log_manager import LogManager, LogRetrievalState
-from backend.models.process import ProcessVersion, Process
+from backend.models.process import ProcessVersion, Process, Batch
 
 
 def test_log_manager_smoke():
@@ -23,9 +23,9 @@ def test_log_manager_smoke():
 
     # Test 2: LogManager instantiation
     print("\n2. Testing LogManager instantiation...")
-    log_manager = LogManager("test-process-id", 1)
-    assert log_manager.process_id == "test-process-id"
-    assert log_manager.version == 1
+    # LogManager is now keyed per Batch (one k8s Job/pod), not per (process_id, version).
+    log_manager = LogManager("test-batch-id")
+    assert log_manager.batch_id == "test-batch-id"
     assert log_manager.stream_task is None
     assert len(log_manager.events_retrieved) == 0
     print("   ✓ LogManager created successfully")
@@ -67,22 +67,25 @@ def test_log_manager_smoke():
     assert log_manager._should_checkpoint(), "Should checkpoint at 10 logs"
     print("   ✓ Checkpoint logic working")
 
-    # Test 6: Verify ProcessVersion has new fields
-    print("\n6. Testing ProcessVersion model fields...")
-    # Check that the attributes exist (will fail if model definition is wrong)
-    assert hasattr(ProcessVersion, 'log_retrieval_state')
-    assert hasattr(ProcessVersion, 'log_last_timestamp')
-    assert hasattr(ProcessVersion, 'log_stream_position')
-    assert hasattr(ProcessVersion, 'log_checkpoint')
-    print("   ✓ All log tracking fields defined in model")
+    # Test 6: Verify Batch has the log tracking fields
+    print("\n6. Testing Batch model fields...")
+    # The per-pod log tracking fields moved off ProcessVersion onto Batch (one Batch == one
+    # k8s Job/pod, and logs are per-pod).
+    assert hasattr(Batch, 'log_retrieval_state')
+    assert hasattr(Batch, 'log_last_timestamp')
+    assert hasattr(Batch, 'log_stream_position')
+    assert hasattr(Batch, 'log_checkpoint')
+    print("   ✓ All log tracking fields defined on Batch")
 
     # Test 7: Verify monitor_job signature
     print("\n7. Testing ProcessVersion.monitor_job signature...")
     import inspect
     sig = inspect.signature(ProcessVersion.monitor_job)
     params = list(sig.parameters.keys())
-    assert 'process_id' in params
-    assert 'version' in params
+    # monitor_job is now batch-keyed: monitor_job(batch_id).
+    assert 'batch_id' in params
+    assert 'process_id' not in params
+    assert 'version' not in params
     print("   ✓ monitor_job has correct signature")
 
     print("\n" + "=" * 60)

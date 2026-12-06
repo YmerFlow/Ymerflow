@@ -4,7 +4,8 @@ import base64
 import json
 
 
-def create_job_manifest(docker_image, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+def create_job_manifest(docker_image, batch_id, batch_index, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+                         project_name, process_name,
                          cluster, storage_base, storage_kwargs,
                          registry_pull_credentials,
                          credential_strategy="static-key", expires_at=None, refresh_token=None):
@@ -54,7 +55,10 @@ def create_job_manifest(docker_image, process_id, version, process_type, paramet
     """
     from backend.config import settings
 
-    job_name = f"process-{process_id}-v{version}"
+    # The Job name is the batch's UUID, used verbatim (also the storage {batch_id} dir in plan 05).
+    # Identity lives in k8s metadata (labels/annotations), not the name — see the labels/annotations
+    # on the pod template and Job below. This replaces the old `process-{id}-v{version}` scheme.
+    job_name = batch_id
 
     # Build environment variables
     env_vars = [
@@ -217,14 +221,27 @@ def create_job_manifest(docker_image, process_id, version, process_type, paramet
         data={".dockerconfigjson": base64.b64encode(dockerconfigjson.encode()).decode()},
     )
 
+    # Selectable identity labels (id-safe: used by the orphan-sweep selector and `kubectl -l …`)
+    # and human-readable annotations (never selected on, so charset/length is unconstrained).
+    # These carry identity that used to be encoded in the Job name. Labels must satisfy k8s's
+    # value syntax (≤63 chars, [a-z0-9A-Z._-]); UUIDs/ints/project ids all qualify.
+    identity_labels = {
+        "app": "ymerflow-process",
+        "project_id": str(project_id),
+        "process_id": str(process_id),
+        "version": str(version),
+        "batch_index": str(batch_index),
+    }
+    identity_annotations = {
+        "ymerflow.io/project_name": project_name or "",
+        "ymerflow.io/process_name": process_name or "",
+    }
+
     # Pod template
     pod_template = client.V1PodTemplateSpec(
         metadata=client.V1ObjectMeta(
-            labels={
-                "app": "ymerflow-process",
-                "process_id": str(process_id),
-                "version": str(version),
-            }
+            labels=dict(identity_labels),
+            annotations=dict(identity_annotations),
         ),
         spec=client.V1PodSpec(
             restart_policy="Never",
@@ -242,13 +259,14 @@ def create_job_manifest(docker_image, process_id, version, process_type, paramet
         ttl_seconds_after_finished=3600  # Cleanup after 1 hour
     )
 
-    # Job with Kueue annotation
+    # Job with Kueue queue label plus the selectable identity labels / human-readable annotations.
     job = client.V1Job(
         api_version="batch/v1",
         kind="Job",
         metadata=client.V1ObjectMeta(
             name=job_name,
-            labels={"kueue.x-k8s.io/queue-name": "ymerflow-queue"}
+            labels={"kueue.x-k8s.io/queue-name": "ymerflow-queue", **identity_labels},
+            annotations=dict(identity_annotations),
         ),
         spec=job_spec
     )
@@ -259,16 +277,21 @@ def create_job_manifest(docker_image, process_id, version, process_type, paramet
     return job, job_name, secret_manifest
 
 
-async def create_job(docker_image, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+async def create_job(docker_image, batch_id, batch_index, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+                      project_name, process_name,
                       cluster, storage_base, storage_kwargs,
                       registry_pull_credentials,
                       credential_strategy="static-key", expires_at=None, refresh_token=None):
     """Create K8s job for process execution on the given Cluster, plus its per-Job registry
-    pull Secret (Design decision 4, docs/plans/registry-backend-hooks.md)."""
+    pull Secret (Design decision 4, docs/plans/registry-backend-hooks.md).
+
+    The Job is named by batch_id (the batch's UUID); process/version/project identity is carried
+    in k8s labels/annotations rather than the name."""
 
     # Create manifests
     job_manifest, job_name, secret_manifest = create_job_manifest(
-        docker_image, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+        docker_image, batch_id, batch_index, process_id, version, process_type, parameters, resource_requests, deadline_seconds, project_id,
+        project_name, process_name,
         cluster, storage_base, storage_kwargs,
         registry_pull_credentials,
         credential_strategy=credential_strategy, expires_at=expires_at, refresh_token=refresh_token

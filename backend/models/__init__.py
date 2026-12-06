@@ -5,7 +5,7 @@ from backend.models.cluster import Cluster
 from backend.models.project import Project, ProjectMember, ProjectInvite, Publication
 from backend.models.api_key import ApiKey
 from backend.models.environment import Environment
-from backend.models.process import Process, ProcessVersion, ProcessLog, ProcessState, ProcessTag
+from backend.models.process import Process, ProcessVersion, ProcessLog, ProcessState, ProcessTag, Batch, VersionFragment
 from backend.models.dataset import Dataset
 from backend.models.workspace import Workspace, WorkspaceVersion
 from backend.models.process_default import ProcessDefault, ProcessDefaultVersion
@@ -37,6 +37,8 @@ __all__ = [
     "ProcessLog",
     "ProcessState",
     "ProcessTag",
+    "Batch",
+    "VersionFragment",
     "Dataset",
     "Workspace",
     "WorkspaceVersion",
