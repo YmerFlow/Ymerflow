@@ -5,7 +5,8 @@
 Plan. Completes [join.md](./architecture/join.md) (the blending branch) and wires the
 full **spatially-constrained inversion (SCI)** flow. **Not yet implemented.** Depends
 on [06](./06-join-concat.md) (the `join` process + rooted output machinery),
-[07](./07-grid-split.md) (overlapping gridded parts + per-cell `gridding.bbox`), and
+[07](./07-grid-split.md) (overlapping gridded parts + per-cell `gridding.bbox`, per
+[grid-split.md](./architecture/grid-split.md)), and
 the fan-out/reuse/parallelism from
 [03](./03-fanout-and-rootless-output.md)–[05](./05-fragment-reuse.md). **No external
 dependency** — overlap duplicates are matched by `(line_id, xdist)`, already in the

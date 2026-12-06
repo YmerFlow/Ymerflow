@@ -5,7 +5,8 @@
 Plan. Makes the manual-edit flow reuse-aware so a per-line edit recomputes only that
 line. **Not yet implemented.** Depends on [03](./03-fanout-and-rootless-output.md)
 (fan-out over input parts) and [05](./05-fragment-reuse.md) (the content-addressed
-store: link / attach / launch). This plan is the concrete delivery of the
+store: link / attach / launch). Reference: [reuse.md](./architecture/reuse.md)
+(part alignment-by-construction and the empty-part contract). This plan is the concrete delivery of the
 fast-iteration + concurrency scenario the architecture exists for: edit a flightline,
 re-run, and edit/re-run another **while the first is still running**, without
 recomputing or clobbering the first.
@@ -56,7 +57,7 @@ part (`extract_dependencies` keys on `/datasets/{id}/` **at any depth**,
 - **Manifest + slug:** `deps/aem-processes/.../dataset_utils.py` `write_info:235-246`
   (`info.json = {id, mime_type, dataset_name, files, parts}`); part slug is
   `slugify(str(fline), separator="_")` (`write_parts:208`) — the SDK's single
-  part-naming path (alignment-by-construction, reuse.md).
+  part-naming path (alignment-by-construction, [reuse.md](./architecture/reuse.md)).
 - **Frontend save flow:** `ProcessContext.jsx saveAllDiffs:336-440` builds one diff per
   dirty dataset path (`buildDiffColumns`), serialises a msgpack diff
   (`inUseDiffs.js:260-281`), `uploadFile`s it (`:407`), and makes a new version with
@@ -120,7 +121,7 @@ environment.
 `save_intermediate_and_apply_diff` / `apply_manual_edits` run **inside each fragment's
 pipeline** on that fragment's narrowed inputs: the line's diff part is applied to the
 line's survey data; an **empty** edit part is a no-op passthrough (the
-"run() must handle an empty part" contract, reuse.md). Because `apply_idx` is
+"run() must handle an empty part" contract, [reuse.md](./architecture/reuse.md)). Because `apply_idx` is
 positional in the part the diff was built against (decision 1), it lines up by
 construction — **the diff format, column name, and libaarhusxyz application function
 are unchanged**; only the input is now one line's slice instead of the whole survey.
