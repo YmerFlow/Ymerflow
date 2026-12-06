@@ -78,6 +78,11 @@ def create_job_manifest(docker_image, batch_id, batch_index, process_id, version
         client.V1EnvVar(name="BACKEND_URL", value=settings.backend_base_url.rstrip("/")),
         client.V1EnvVar(name="STORAGE_BASE", value=storage_base),
         client.V1EnvVar(name="STORAGE_KWARGS_JSON", value=json.dumps(storage_kwargs)),
+        # The whole-run wall-clock budget T (== this pod's active_deadline_seconds; all P batch
+        # pods get the same T, un-scaled by batch size). The runner divides it evenly across the
+        # fragments in this batch and enforces that per-fragment budget in-loop so one runaway
+        # fragment can't starve its batch-mates. See docs/plans/parallelization/04-...
+        client.V1EnvVar(name="DEADLINE_SECONDS", value=str(deadline_seconds)),
     ]
 
     # Expose the pod's real CPU/memory limit so in-pod code (e.g. SimPEG's
@@ -170,6 +175,11 @@ def create_job_manifest(docker_image, batch_id, batch_index, process_id, version
             client.V1EnvVar(name="STORAGE_REFRESH_TOKEN", value=refresh_token),
         ])
 
+    # Only genuine K8s resources go into the container's requests/limits — `parallelism` is a
+    # backend-only concurrency knob that travels in the same resource_requests dict.
+    k8s_resources = {k: v for k, v in (resource_requests or {}).items()
+                     if k in ("cpu", "memory", "ephemeral-storage")} or None
+
     # Container spec
     container = client.V1Container(
         name="process",
@@ -186,8 +196,12 @@ def create_job_manifest(docker_image, batch_id, batch_index, process_id, version
         env=env_vars,
         volume_mounts=extra_volume_mounts or None,
         resources=client.V1ResourceRequirements(
-            requests=resource_requests,
-            limits=resource_requests  # Same as requests for now
+            # `parallelism` rides inside resource_requests (it is a resource the user sets next to
+            # cpu/memory) but it is a BACKEND concurrency knob, not a K8s resource — the kubelet
+            # would reject it in a container's requests/limits. Strip it (and anything else that
+            # isn't a real k8s resource) here; the pod is sized per-fragment, independent of P.
+            requests=k8s_resources,
+            limits=k8s_resources  # Same as requests for now
         )
     )
 

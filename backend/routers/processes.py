@@ -23,6 +23,7 @@ class ResourceRequests(BaseModel):
     cpu: str = Field("1000m", description="CPU request in Kubernetes notation, e.g. '500m' (0.5 cores) or '4' (4 cores). Default 1 CPU is fine for imports/processing; inversions require significantly more — set based on dataset size and available environment resources.")
     memory: str = Field("2Gi", description="Memory request, e.g. '512Mi' or '4Gi'. Default 2Gi is fine for imports/processing; inversions require significantly more — set based on dataset size and available environment resources.")
     ephemeral_storage: str = Field("10Gi", alias="ephemeral-storage", description="Temporary disk space for the job")
+    parallelism: int = Field(1, ge=1, description="Maximum number of pods to spread this run across (concurrency ceiling P). Only bites for a fan-out (per-part) process: the runnable fragments are dealt round-robin across min(P, n_fragments) batches, each one pod looping its fragments sequentially. P=1 runs everything in one looping pod. P is a ceiling, not a guarantee — Kueue admits as many batch pods as cluster quota allows. Pod SIZE (cpu/memory) is independent of P.")
 
     model_config = {"populate_by_name": True}
 

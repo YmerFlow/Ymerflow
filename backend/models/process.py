@@ -322,6 +322,16 @@ class Process(Base):
         })
         deadline_seconds = proc.get("deadline_seconds", 3600)
 
+        # --- Validate parallelism (P) ---
+        # P rides inside resource_requests (a user-set knob alongside cpu/memory), defaults to 1,
+        # and must be a positive integer — validated like the other resource requests. It is a
+        # pure concurrency ceiling (how many pods the runnable fragments spread across); it does
+        # NOT affect pod size, so the single-node-capacity check below (cpu/memory vs one node) is
+        # unchanged. See docs/plans/parallelization/04-parallelism-batching.md.
+        parallelism = resource_requests.get("parallelism", 1)
+        if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
+            raise HTTPException(status_code=400, detail="parallelism must be a positive integer")
+
         # --- Resolve and validate the requested cluster ---
         # Re-derives the allowed set and limits server-side rather than trusting the
         # submitted cluster/resource_requests — the client already enforced the same
@@ -490,12 +500,18 @@ class ProcessVersion(Base):
         a lazy-load on the process backref, which isn't populated by selectinload(Process.versions)
         and would raise a MissingGreenlet error in async context.
         """
-        # started_at/completed_at (the billing clock) live on the batch now. In this plan there is
-        # exactly one batch; its span is the run length. Requires self.batches to be eagerly
-        # loaded. (Multi-batch run_length — the span across batches — is deferred to plan 04.)
-        batch = self.batches[0] if self.batches else None
-        started_at = batch.started_at if batch else None
-        completed_at = batch.completed_at if batch else None
+        # started_at/completed_at (the billing clock) live on the batch. A version now owns up to
+        # P batches (plan 04), so its run span is the UNION across them: started_at = the earliest
+        # pod start, completed_at = the latest pod completion — but reported as complete only once
+        # no still-running batch remains (a batch that never started a pod has no clock and does
+        # not block completion). run_length is the whole-run wall-clock span. Requires self.batches
+        # eagerly loaded. With a single batch this is exactly that batch's span (≡ plan 03).
+        started = [b.started_at for b in self.batches if b.started_at]
+        completed = [b.completed_at for b in self.batches if b.completed_at]
+        started_at = min(started) if started else None
+        all_batches_settled = bool(self.batches) and all(
+            (b.completed_at is not None) or (b.started_at is None) for b in self.batches)
+        completed_at = max(completed) if (completed and all_batches_settled) else None
         run_length = None
         if started_at is not None and completed_at is not None:
             run_length = _iso8601_duration(completed_at - started_at)
@@ -1339,44 +1355,64 @@ class ProcessVersion(Base):
                 # runner reads it unchanged) or a list of (part_path, narrowed_params) otherwise.
                 fanout = await process_version._fanout_fragments(db, process, environment)
 
-                # --- Create the single Batch (one pod) that runs this version's fragments ---
-                # Its UUID is used verbatim as the k8s Job name (set after create_job below). The
-                # batch owns the per-run execution/billing/log fields; it is created now so the
-                # short-lived refresh_token_hash below can be stored on it, and its id is the Job
-                # name passed to create_job. In this plan all fragments go into ONE batch (one pod
-                # looping them); multi-batch parallelism is plan 04.
+                # --- Partition the runnable fragments into batches (plan 04) ---
+                # parallelism P (how many pods to spread across) rides in resource_requests,
+                # validated positive at submit. The runnable fragments are dealt ROUND-ROBIN across
+                # min(P, n_runnable) batches — one Kubernetes Job/pod each, looping its fragments
+                # sequentially. Round-robin (not contiguous chunks) so uneven per-fragment cost
+                # (long vs short lines) spreads evenly across pods. P is a CEILING: all batch Jobs
+                # are created suspended and Kueue admits as many as cluster quota allows. Batching
+                # never changes WHICH fragments run (03's "all run" still holds), nor the on-disk
+                # result (each fragment writes its own part-keyed store dir, never batch-keyed) —
+                # only how many pods carry them. Each batch's UUID is its k8s Job name; identity
+                # lives in k8s labels/annotations (job_orchestrator). P=1 ⟹ one batch looping all
+                # fragments ≡ plan 03. See docs/plans/parallelization/04-parallelism-batching.md.
                 from backend.services.log_manager import LogRetrievalState
-                batch = Batch(
-                    id=str(uuid.uuid4()),
-                    process_version_id=process_version.id,
-                    batch_index=0,
-                    k8s_namespace=cluster.namespace,
-                    log_retrieval_state=LogRetrievalState.NOT_STARTED,
-                )
-                db.add(batch)
+                parallelism = max(1, int((process_version.resource_requests or {}).get("parallelism", 1) or 1))
+
+                def _new_batch(index):
+                    b = Batch(
+                        id=str(uuid.uuid4()),
+                        process_version_id=process_version.id,
+                        batch_index=index,
+                        k8s_namespace=cluster.namespace,
+                        log_retrieval_state=LogRetrievalState.NOT_STARTED,
+                    )
+                    db.add(b)
+                    return b
+
+                # batch_specs: ordered list of (Batch, launch_parameters) handed to create_job.
                 if fanout is None:
-                    # Degenerate / whole: keep the single root fragment from create_queued and send
-                    # today's EXACT bare payload. Byte-identical to the pre-fan-out path.
-                    launch_parameters = process_version.parameters
+                    # Degenerate / whole-dataset: exactly one fragment (root) → one batch regardless
+                    # of P, sent as today's EXACT bare payload (byte-identical to the pre-fan-out
+                    # path — an old-environment runner reads it unchanged).
+                    batch = _new_batch(0)
                     for fragment in process_version.fragments:
                         fragment.batch_id = batch.id
+                    batch_specs = [(batch, process_version.parameters)]
                 else:
-                    # Fan-out: replace the placeholder root fragment with one fragment per part, all
-                    # bound to this single batch; send the ordered list of {part_path, parameters}.
+                    # Fan-out: replace the placeholder root fragment(s) with one fragment per part,
+                    # each bound to its assigned batch, and build each batch's ordered list of
+                    # {part_path, parameters}.
                     for fragment in list(process_version.fragments):
                         await db.delete(fragment)
-                    launch_parameters = []
-                    for part_path, narrowed in fanout:
+                    n_runnable = len(fanout)
+                    n_batches = min(parallelism, n_runnable)
+                    batches = [_new_batch(i) for i in range(n_batches)]
+                    launch_lists = [[] for _ in range(n_batches)]
+                    for i, (part_path, narrowed) in enumerate(fanout):
+                        b = batches[i % n_batches]
                         db.add(VersionFragment(
                             process_version_id=process_version.id,
                             part_path=part_path,
                             state=ProcessState.QUEUED,
-                            batch_id=batch.id,
+                            batch_id=b.id,
                         ))
-                        launch_parameters.append({"part_path": part_path, "parameters": narrowed})
+                        launch_lists[i % n_batches].append({"part_path": part_path, "parameters": narrowed})
+                    batch_specs = list(zip(batches, launch_lists))
                     await process_version.add_log_entry(
-                        db, f"Fanned out into {len(launch_parameters)} fragment(s): "
-                            f"{', '.join(pp for pp, _ in fanout)}")
+                        db, f"Fanned out into {n_runnable} fragment(s) across {n_batches} batch(es) "
+                            f"(parallelism={parallelism}): {', '.join(pp for pp, _ in fanout)}")
                 await db.commit()
 
                 # --- Ensure storage credentials are ready before job launch ---
@@ -1411,35 +1447,12 @@ class ProcessVersion(Base):
                 handler = get_protocol_handler(storage_backend.protocol)
                 storage_base = handler.storage_base_url(project, storage_backend)
 
-                # --- Mint per-job credentials for short-lived backends ---
-                # static-key (the default) hands the pod the persistent project-scoped credential.
-                # short-lived mints a fresh credential for this job specifically and hands the runner
-                # an opaque refresh token so it can re-mint via /internal/.../storage-credentials/
-                # refresh as the job runs — see docs/plans/done/short-lived-storage-credentials-04-
-                # runner-refresh-loop.md.
+                # Credential strategy is a per-backend property, resolved once. The actual
+                # per-pod credential mint + storage_kwargs happens PER BATCH below: short-lived
+                # mints a fresh credential and refresh token for each batch (the refresh endpoint
+                # matches the token hash against ANY of the version's batches — see
+                # routers/internal.py), so one shared mint would only authorise one pod.
                 credential_strategy = storage_backend.credential_strategy
-                job_expires_at = None
-                refresh_token = None
-                if credential_strategy == "short-lived":
-                    import secrets
-                    import hashlib
-
-                    strategy = get_strategy(credential_strategy)
-                    # End the read transaction before minting credentials in a worker thread.
-                    await db.commit()
-                    mint_result = await asyncio.to_thread(strategy.mint, project, storage_backend)
-                    project_scoped_creds = mint_result["credentials"]
-                    job_expires_at = mint_result["expires_at"]
-
-                    refresh_token = secrets.token_urlsafe(32)
-                    batch.refresh_token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
-                else:
-                    project_scoped_creds = {
-                        "access_key": project.storage_access_key,
-                        "secret_key": project.storage_secret_key,
-                    }
-
-                storage_kwargs = handler.fsspec_kwargs(storage_backend, project_scoped_creds)
 
                 # --- Resolve registry pull credentials for the Job's own image ---
                 # Mirrors the storage-backend resolution above, for the third pluggable-backend
@@ -1464,51 +1477,80 @@ class ProcessVersion(Base):
                 await db.commit()
                 registry_pull_credentials = await registry_handler.pull_credentials(registry_backend.config)
 
-                # --- Create K8s job ---
+                # --- Create one K8s Job per batch ---
                 # environment (resolved above, before fan-out) carries THIS version's image — a
                 # later version with a different environment must not change an already-queued job's.
-                # NOTE: started_at (the billing clock) is set at the STARTING transition in
-                # _wait_for_pod — when the pod starts coming up — NOT here at submission, so
+                # NOTE: started_at (the billing clock) is set per batch at the STARTING transition in
+                # _wait_for_pod — when that pod starts coming up — NOT here at submission, so
                 # queue-wait time is not billed. A job that fails before any pod exists keeps
                 # started_at=None → runtime_seconds=0 (see _handle_job_completion).
                 #
-                # The Job name is the batch's UUID; identity goes in k8s labels/annotations, not
-                # the name. End the transaction before the (K8s-only, no-db) job creation so the
-                # connection is free during it; the k8s_job_name/namespace write below re-opens
-                # and commits.
-                await db.commit()
-                job_name = await create_job(
-                    docker_image=environment.docker_image,
-                    batch_id=batch.id,
-                    batch_index=batch.batch_index,
-                    process_id=process_version.process_id,
-                    version=process_version.version,
-                    process_type=process_version.type,
-                    parameters=launch_parameters,
-                    resource_requests=process_version.resource_requests,
-                    deadline_seconds=process_version.deadline_seconds,
-                    project_id=process.project_id,
-                    project_name=project.name,
-                    process_name=process.name,
-                    cluster=cluster,
-                    storage_base=storage_base,
-                    storage_kwargs=storage_kwargs,
-                    registry_pull_credentials=registry_pull_credentials,
-                    credential_strategy=credential_strategy,
-                    expires_at=job_expires_at,
-                    refresh_token=refresh_token
-                )
-                batch.k8s_job_name = job_name
-                batch.k8s_namespace = cluster.namespace
-                await db.commit()
+                # Each batch's Job name is that batch's own UUID; identity goes in k8s labels/
+                # annotations, not the name. active_deadline_seconds is the whole-run budget T for
+                # EVERY batch (un-scaled by batch size) — the pods run in parallel, each loops its
+                # share within T; the runner enforces the per-fragment T/n budget in-loop. All
+                # Jobs are created suspended; Kueue admits per quota.
+                import secrets
+                import hashlib
+                batch_ids = []
+                for batch, launch_parameters in batch_specs:
+                    # Per-batch storage credential. short-lived mints a fresh credential + opaque
+                    # refresh token for THIS batch (stored as a hash on the batch); static-key hands
+                    # every pod the same persistent project-scoped credential.
+                    job_expires_at = None
+                    refresh_token = None
+                    if credential_strategy == "short-lived":
+                        strategy = get_strategy(credential_strategy)
+                        # End the read transaction before minting credentials in a worker thread.
+                        await db.commit()
+                        mint_result = await asyncio.to_thread(strategy.mint, project, storage_backend)
+                        project_scoped_creds = mint_result["credentials"]
+                        job_expires_at = mint_result["expires_at"]
+                        refresh_token = secrets.token_urlsafe(32)
+                        batch.refresh_token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+                    else:
+                        project_scoped_creds = {
+                            "access_key": project.storage_access_key,
+                            "secret_key": project.storage_secret_key,
+                        }
+                    storage_kwargs = handler.fsspec_kwargs(storage_backend, project_scoped_creds)
 
-                logger.info(f"▶️ K8s job created: {job_name}")
-                await process_version.add_log_entry(db, f"K8s job created: {batch.k8s_namespace}.{batch.k8s_job_name}")
+                    # End the transaction (flushing any refresh_token_hash write) before the
+                    # (K8s-only, no-db) job creation; the k8s_job_name/namespace write re-opens it.
+                    await db.commit()
+                    job_name = await create_job(
+                        docker_image=environment.docker_image,
+                        batch_id=batch.id,
+                        batch_index=batch.batch_index,
+                        process_id=process_version.process_id,
+                        version=process_version.version,
+                        process_type=process_version.type,
+                        parameters=launch_parameters,
+                        resource_requests=process_version.resource_requests,
+                        deadline_seconds=process_version.deadline_seconds,
+                        project_id=process.project_id,
+                        project_name=project.name,
+                        process_name=process.name,
+                        cluster=cluster,
+                        storage_base=storage_base,
+                        storage_kwargs=storage_kwargs,
+                        registry_pull_credentials=registry_pull_credentials,
+                        credential_strategy=credential_strategy,
+                        expires_at=job_expires_at,
+                        refresh_token=refresh_token
+                    )
+                    batch.k8s_job_name = job_name
+                    batch.k8s_namespace = cluster.namespace
+                    await db.commit()
 
-                batch_id = batch.id
+                    logger.info(f"▶️ K8s job created: {job_name} (batch {batch.batch_index})")
+                    await process_version.add_log_entry(db, f"K8s job created: {batch.k8s_namespace}.{batch.k8s_job_name}")
+                    batch_ids.append(batch.id)
 
-            # Delegate monitoring to monitor_job (resumable on backend restart)
-            await ProcessVersion.monitor_job(batch_id)
+            # Delegate monitoring to one monitor per batch (each resumable on backend restart via
+            # resume_orphaned_monitors). gather keeps run_task alive — and the tasks referenced —
+            # until every batch's monitor finishes; recompute_state rolls the version up across them.
+            await asyncio.gather(*(ProcessVersion.monitor_job(bid) for bid in batch_ids))
 
         except Exception as e:
             logger.error(f"❌ Process task error: {self.process_id} v{self.version} - {str(e)}", exc_info=True)
@@ -1622,8 +1664,10 @@ class ProcessVersion(Base):
         fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
         await db.commit()  # free the pooled connection before the synchronous storage IO
 
-        # 1. Per-fragment state from commit-marker presence.
-        done_slugs = set()
+        # 1. Per-fragment state from commit-marker presence — for THIS batch's fragments only.
+        #    (Each batch's monitor calls this when its own pod terminates; it derives only its own
+        #    fragments, leaving sibling batches' fragments at their current non-terminal state.)
+        n_done = 0
         for fragment in fragments:
             pp = fragment.part_path
             slug = pp.split("/", 1)[1] if "/" in pp else pp
@@ -1632,11 +1676,32 @@ class ProcessVersion(Base):
             fragment.state = ProcessState.DONE if present else ProcessState.FAILED
             db.add(fragment)
             if present:
-                done_slugs.add(slug)
+                n_done += 1
         await db.commit()
-        logger.info(f"Fragment states derived: {len(done_slugs)}/{len(fragments)} DONE")
+        logger.info(f"Batch fragment states derived: {n_done}/{len(fragments)} DONE")
 
-        # 2. Merge the DONE fragments' per-part markers into each output's info.json.
+        # 2. Defer the merge until EVERY batch of this version is terminal (plan 04). A version
+        #    owns up to P batches running in parallel; the canonical info.json must union ALL
+        #    batches' DONE fragments, so only the LAST batch to settle performs the merge. If any
+        #    fragment is still non-terminal, another batch's pod is still in flight — return and let
+        #    that batch's own completion trigger the merge. done_slugs below is therefore the set of
+        #    DONE fragments across the WHOLE version, not just this batch.
+        all_frags = (await db.execute(
+            select(VersionFragment).where(VersionFragment.process_version_id == self.id)
+        )).scalars().all()
+        terminal = {ProcessState.DONE, ProcessState.FAILED}
+        if any(f.state not in terminal for f in all_frags):
+            await db.commit()
+            logger.info(f"Merge deferred: {sum(1 for f in all_frags if f.state in terminal)}/"
+                        f"{len(all_frags)} fragment(s) terminal — waiting for sibling batch(es)")
+            return
+        done_slugs = {
+            (f.part_path.split("/", 1)[1] if "/" in f.part_path else f.part_path)
+            for f in all_frags if f.state == ProcessState.DONE
+        }
+        await db.commit()  # end the read transaction before the synchronous storage merge below
+
+        # 3. Merge the DONE fragments' per-part markers into each output's info.json.
         datasets_prefix = f"{storage_base}/processes/{process.id}/{self.version}/datasets/"
         bucket_and_path = datasets_prefix.split('://', 1)[1]
         try:

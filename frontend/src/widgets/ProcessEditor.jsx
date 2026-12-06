@@ -90,6 +90,9 @@ export default function ProcessEditor() {
   const [cpuCores, setCpuCores] = useState(1);
   const [memoryGb, setMemoryGb] = useState(2);
   const [deadlineMinutes, setDeadlineMinutes] = useState(60);
+  // parallelism P — concurrency ceiling (how many pods the runnable fragments spread across).
+  // Rides in resource_requests next to cpu/memory; positive integer, default 1 (one looping pod).
+  const [parallelism, setParallelism] = useState(1);
   const [clusterId, setClusterId] = useState(null);
   const [showResourceModal, setShowResourceModal] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
@@ -150,6 +153,7 @@ export default function ProcessEditor() {
     setCpuCores(1);
     setMemoryGb(2);
     setDeadlineMinutes(60);
+    setParallelism(1);
     setClusterId(null);
   }, [newProcessToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -174,6 +178,7 @@ export default function ProcessEditor() {
       const cpuStr = versionObj.resource_requests.cpu ?? "1000m";
       setCpuCores(cpuStr.endsWith('m') ? parseInt(cpuStr) / 1000 : parseFloat(cpuStr));
       setMemoryGb(parseFloat(versionObj.resource_requests.memory ?? "2Gi"));
+      setParallelism(parseInt(versionObj.resource_requests.parallelism ?? 1) || 1);
     }
     if (versionObj.deadline_seconds != null) setDeadlineMinutes(versionObj.deadline_seconds / 60);
     setClusterId(versionObj.cluster?.id ?? null);
@@ -259,6 +264,7 @@ export default function ProcessEditor() {
       cpu: `${Math.floor(cpuCores * 1000)}m`,
       memory: `${memoryGb}Gi`,
       "ephemeral-storage": "10Gi",
+      parallelism,
     },
     deadline_seconds: deadlineMinutes * 60,
     cluster_id: clusterId || null,
@@ -283,6 +289,7 @@ export default function ProcessEditor() {
       const cpuStr = v.resource_requests.cpu ?? "1000m";
       nextCpu = cpuStr.endsWith('m') ? parseInt(cpuStr) / 1000 : parseFloat(cpuStr);
       nextMem = parseFloat(v.resource_requests.memory ?? "2Gi");
+      setParallelism(parseInt(v.resource_requests.parallelism ?? 1) || 1);
     }
     if (v.deadline_seconds != null) nextDeadline = v.deadline_seconds / 60;
 
@@ -320,6 +327,7 @@ export default function ProcessEditor() {
         cpu: `${Math.floor(cpuCores * 1000)}m`,
         memory: `${memoryGb}Gi`,
         "ephemeral-storage": "10Gi",
+        parallelism,
       },
       deadline_seconds: deadlineMinutes * 60,
       cluster: cluster ? { id: cluster.id, name: cluster.name } : null,
@@ -346,6 +354,7 @@ export default function ProcessEditor() {
       const cpuStr = body.resource_requests.cpu ?? "1000m";
       setCpuCores(cpuStr.endsWith('m') ? parseInt(cpuStr) / 1000 : parseFloat(cpuStr));
       setMemoryGb(parseFloat(body.resource_requests.memory ?? "2Gi"));
+      setParallelism(parseInt(body.resource_requests.parallelism ?? 1) || 1);
     }
     if (body.deadline_seconds != null) setDeadlineMinutes(body.deadline_seconds / 60);
 
@@ -362,7 +371,8 @@ export default function ProcessEditor() {
     const resourceRequests = {
       cpu: `${Math.floor(cpuCores * 1000)}m`,
       memory: `${memoryGb}Gi`,
-      "ephemeral-storage": "10Gi"
+      "ephemeral-storage": "10Gi",
+      parallelism
     };
     if (isExisting) {
       createProcessMutation.mutate({
@@ -488,6 +498,7 @@ export default function ProcessEditor() {
               <div className="mb-2"><strong>CPU:</strong> {cpuCores} cores</div>
               <div className="mb-2"><strong>Memory:</strong> {memoryGb} GB</div>
               <div className="mb-2"><strong>Deadline:</strong> {deadlineMinutes} minutes</div>
+              <div className="mb-2"><strong>Parallelism:</strong> {parallelism} {parallelism === 1 ? "pod" : "pods"}</div>
             </Card.Body>
             {CostDisplay && (
               <Card.Footer className="text-muted">
@@ -568,6 +579,17 @@ export default function ProcessEditor() {
             <label className="form-label">Deadline (minutes)</label>
             <input type="number" className="form-control" min="1" {...(maxDeadlineMinutes != null ? { max: maxDeadlineMinutes } : {})}
               value={deadlineMinutes} onChange={e => setDeadlineMinutes(parseInt(e.target.value) || 60)} />
+          </div>
+          <div className="mb-3">
+            <label className="form-label">Parallelism (max pods)</label>
+            <input type="number" className="form-control" min="1" step="1"
+              value={parallelism} onChange={e => setParallelism(Math.max(1, parseInt(e.target.value) || 1))} />
+            <div className="form-text">
+              Maximum pods to spread this run across. Only affects per-part (fan-out) processes:
+              the parts are dealt across up to this many pods, each looping its parts in sequence.
+              1 runs everything in a single pod. A ceiling, not a guarantee — the cluster admits as
+              many pods as its quota allows. Pod CPU/memory is per-pod, independent of this value.
+            </div>
           </div>
           {CostDisplay && (
             <div className="alert alert-info">
