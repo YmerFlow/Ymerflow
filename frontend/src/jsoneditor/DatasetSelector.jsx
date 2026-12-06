@@ -27,7 +27,10 @@ export default function DatasetSelector({ value, onChange, id, required, targetM
     const ds = droppedDict(item);
     if (!ds) return;
     const display = `${ds.process_name} / v${ds.process_version} / ${ds.dataset_name}`;
-    onChange(ds.url);
+    // Commit the info.json manifest URL — the uniform reference for rooted and
+    // rootless datasets (rootless datasets have a null root `url`). Falls back to
+    // the root `url` only if a dataset somehow exposes no info_url.
+    onChange(ds.info_url || ds.url);
     setDisplayValue(display);
     setSearchText(display);
     setShowDropdown(false);
@@ -136,7 +139,7 @@ export default function DatasetSelector({ value, onChange, id, required, targetM
           return {
             type: 'item',
             display: `${key} / ${first.dataset_name}`,
-            url: first.url,
+            url: first.info_url || first.url,
             data: first
           };
         }
@@ -146,7 +149,7 @@ export default function DatasetSelector({ value, onChange, id, required, targetM
       return filtered.map(ds => ({
         type: 'item',
         display: `${ds.process_name} / v${ds.process_version} / ${ds.dataset_name}`,
-        url: ds.url,
+        url: ds.info_url || ds.url,
         data: ds
       }));
     }

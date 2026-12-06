@@ -34,6 +34,80 @@ def _iso8601_duration(delta: timedelta) -> str:
     return f"{sign}PT{''.join(parts)}"
 
 
+def _is_info_json_url(value) -> bool:
+    """Whether a parameter value is a dataset `info.json` manifest reference.
+
+    A dataset input is referenced by its `info.json` URL (see
+    docs/plans/parallelization/architecture/rootless-datasets.md "The url field").
+    Matched here on both HTTP `/files/.../datasets/{id}/info.json` and the storage
+    `<scheme>://.../datasets/{id}/info.json` form (run_task narrows on the storage
+    params), i.e. any URL under a `/datasets/{id}/` dir whose leaf is `info.json`.
+    """
+    return (isinstance(value, str)
+            and "/datasets/" in value
+            and value.rstrip("/").endswith("/info.json"))
+
+
+def _collect_info_json_urls(obj, found=None) -> set:
+    """Every distinct dataset `info.json` URL appearing anywhere in `obj`."""
+    if found is None:
+        found = set()
+    if _is_info_json_url(obj):
+        found.add(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_info_json_urls(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_info_json_urls(v, found)
+    return found
+
+
+def _narrow_params(obj, manifests: dict, slug: str):
+    """A deep copy of `obj` with each dataset `info.json` URL replaced by that
+    part's primary data-file URL (or None if the input has no part by that name).
+
+    `manifests` maps info.json URL → its parsed manifest. The substituted value is
+    the part's msgpack (the manifest's top-level `mime_type` key of the part's
+    `files` map); an absent part narrows to None — "this input has no part by this
+    name" — which a fragmentable process treats as an empty input for that part
+    (see reuse.md "fragment universe", decision 5).
+    """
+    if _is_info_json_url(obj):
+        manifest = manifests[obj]
+        part = (manifest.get("parts") or {}).get(slug)
+        if not part:
+            return None
+        return (part.get("files") or {}).get(manifest.get("mime_type"))
+    if isinstance(obj, dict):
+        return {k: _narrow_params(v, manifests, slug) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_narrow_params(v, manifests, slug) for v in obj]
+    return obj
+
+
+def _merge_fragment_json(a, b, path: str = ""):
+    """Recursively merge marker `b` into `a`, erroring on a conflicting leaf.
+
+    Dicts union key-by-key (so `files`/`parts` maps accumulate across fragments);
+    a key present in both recurses. The metadata scalars (`id`, `mime_type`,
+    `dataset_name`) are identical across one output's fragments and so merge by
+    equality. Part keys are distinct by construction, so the `parts` union never
+    collides — a duplicate leaf with DIFFERENT values is a bug and is raised as a
+    HARD ERROR, never silently resolved (plan 03 validation #6).
+    """
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = dict(a)
+        for k, v in b.items():
+            out[k] = _merge_fragment_json(out[k], v, f"{path}.{k}") if k in out else v
+        return out
+    if a == b:
+        return a
+    raise ValueError(
+        f"Conflicting values while merging fragment markers at '{path or '<root>'}': "
+        f"{a!r} != {b!r}")
+
+
 class ProcessState(str, enum.Enum):
     QUEUED = "queued"
     STARTING = "starting"
@@ -1104,7 +1178,28 @@ class ProcessVersion(Base):
         await hooks.run_async.job_completed(db, process, process_version, runtime_seconds, status)
         await db.commit()
 
-        if status == "succeeded":
+        fragments = batch.fragments  # eagerly loaded by monitor_job (selectinload(Batch.fragments))
+
+        if ProcessVersion._is_fanout(fragments):
+            # Fan-out: fragment state is derived from each fragment's commit marker
+            # (NOT the pod exit code — one failing fragment must not condemn its
+            # batch-mates), the DONE fragments' markers are merged into each output's
+            # info.json, and the version state is then rolled up from its fragments.
+            # Run on both pod outcomes: a deadline/OOM that killed the pod after some
+            # fragments finished still leaves those DONE (markers present) and the
+            # rest FAILED (markers absent).
+            await process_version.add_log_entry(db, f"Pod finished in {runtime_seconds:.1f}s; "
+                                                    f"assembling {len(fragments)} fragment(s)")
+            if not process_version.datasets:
+                try:
+                    await process_version._assemble_fragments(db, process, fragments)
+                except Exception as e:
+                    logger.warning(f"Could not assemble fragments (may already exist): {e}")
+            await process_version.update_state(db, process.project_id)
+            logger.info(f"🧩 Fan-out version assembled: {process_version.process_id} "
+                        f"v{process_version.version} → {process_version.state}")
+
+        elif status == "succeeded":
             await process_version.add_log_entry(db, f"Process completed in {runtime_seconds:.1f}s")
 
             # Create output datasets (skip if already exist - recovery case)
@@ -1226,11 +1321,30 @@ class ProcessVersion(Base):
                 from backend.services.websocket_service import ws_manager
                 await ws_manager.broadcast_state({"refetch": True})
 
-                # --- Create the single Batch (1:1:1) that will run this version ---
+                # --- Resolve the environment (its baked schemas carry the fan-out capability) ---
+                # Read type/environment from THIS version, not the process — a later version with a
+                # different environment must not change the image an already-queued job launches with.
+                stmt = select(Environment).where(Environment.id == process_version.environment_id)
+                result = await db.execute(stmt)
+                environment = result.scalar_one_or_none()
+                if not environment:
+                    await process_version.add_log_entry(db, "ERROR: Environment not found")
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+                    return
+
+                # --- Fan-out (docs/plans/parallelization/03) ---
+                # A fragmentable version fans out into one fragment per input part; a non-fragmentable
+                # (or line-less-input) version stays the single root fragment. `fanout` is None for
+                # the latter (the degenerate case, sent as today's bare payload — an old-environment
+                # runner reads it unchanged) or a list of (part_path, narrowed_params) otherwise.
+                fanout = await process_version._fanout_fragments(db, process, environment)
+
+                # --- Create the single Batch (one pod) that runs this version's fragments ---
                 # Its UUID is used verbatim as the k8s Job name (set after create_job below). The
                 # batch owns the per-run execution/billing/log fields; it is created now so the
                 # short-lived refresh_token_hash below can be stored on it, and its id is the Job
-                # name passed to create_job. The single root fragment binds to it.
+                # name passed to create_job. In this plan all fragments go into ONE batch (one pod
+                # looping them); multi-batch parallelism is plan 04.
                 from backend.services.log_manager import LogRetrievalState
                 batch = Batch(
                     id=str(uuid.uuid4()),
@@ -1240,8 +1354,29 @@ class ProcessVersion(Base):
                     log_retrieval_state=LogRetrievalState.NOT_STARTED,
                 )
                 db.add(batch)
-                for fragment in process_version.fragments:
-                    fragment.batch_id = batch.id
+                if fanout is None:
+                    # Degenerate / whole: keep the single root fragment from create_queued and send
+                    # today's EXACT bare payload. Byte-identical to the pre-fan-out path.
+                    launch_parameters = process_version.parameters
+                    for fragment in process_version.fragments:
+                        fragment.batch_id = batch.id
+                else:
+                    # Fan-out: replace the placeholder root fragment with one fragment per part, all
+                    # bound to this single batch; send the ordered list of {part_path, parameters}.
+                    for fragment in list(process_version.fragments):
+                        await db.delete(fragment)
+                    launch_parameters = []
+                    for part_path, narrowed in fanout:
+                        db.add(VersionFragment(
+                            process_version_id=process_version.id,
+                            part_path=part_path,
+                            state=ProcessState.QUEUED,
+                            batch_id=batch.id,
+                        ))
+                        launch_parameters.append({"part_path": part_path, "parameters": narrowed})
+                    await process_version.add_log_entry(
+                        db, f"Fanned out into {len(launch_parameters)} fragment(s): "
+                            f"{', '.join(pp for pp, _ in fanout)}")
                 await db.commit()
 
                 # --- Ensure storage credentials are ready before job launch ---
@@ -1330,17 +1465,8 @@ class ProcessVersion(Base):
                 registry_pull_credentials = await registry_handler.pull_credentials(registry_backend.config)
 
                 # --- Create K8s job ---
-                # Read type/environment from THIS version, not the process — a later version with a
-                # different environment must not change the image an already-queued job launches with.
-                stmt = select(Environment).where(Environment.id == process_version.environment_id)
-                result = await db.execute(stmt)
-                environment = result.scalar_one_or_none()
-
-                if not environment:
-                    await process_version.add_log_entry(db, "ERROR: Environment not found")
-                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
-                    return
-
+                # environment (resolved above, before fan-out) carries THIS version's image — a
+                # later version with a different environment must not change an already-queued job's.
                 # NOTE: started_at (the billing clock) is set at the STARTING transition in
                 # _wait_for_pod — when the pod starts coming up — NOT here at submission, so
                 # queue-wait time is not billed. A job that fails before any pod exists keeps
@@ -1358,7 +1484,7 @@ class ProcessVersion(Base):
                     process_id=process_version.process_id,
                     version=process_version.version,
                     process_type=process_version.type,
-                    parameters=process_version.parameters,
+                    parameters=launch_parameters,
                     resource_requests=process_version.resource_requests,
                     deadline_seconds=process_version.deadline_seconds,
                     project_id=process.project_id,
@@ -1403,6 +1529,167 @@ class ProcessVersion(Base):
             except Exception as inner_e:
                 logger.error(f"Failed to update process state after task error: {inner_e}", exc_info=True)
 
+
+    @staticmethod
+    def _is_fanout(fragments) -> bool:
+        """Whether this version fanned out (vs the single whole-dataset root fragment).
+
+        Fan-out ⟺ not the degenerate case of exactly one fragment at `root`. The
+        degenerate case keeps today's whole-dataset completion path byte-identical.
+        """
+        return not (len(fragments) == 1 and fragments[0].part_path == "root")
+
+    async def _fanout_fragments(self, db: AsyncSession, process: "Process", environment):
+        """The version's fan-out plan: None for a whole-dataset run, else a list of
+        (part_path, narrowed_params) — one per input part.
+
+        A process type declares its fan-out capability as `x-fragmentable` in its
+        schema (baked into environment.process_types): `per_part`/`parts-only` always
+        fans out; `either` reads a per-run `per_part` parameter; anything else
+        (whole-only / absent) never fans out. When fanning out, each dataset-valued
+        parameter is read as an `info.json` manifest; the fragment universe is the
+        UNION of part names across all of them (reuse.md "fragment universe"), and
+        each fragment's inputs are narrowed to that part's data-file URL(s) (absent →
+        null). An input with no parts (a line-less / single-flightline dataset) yields
+        an empty universe → None → the degenerate whole run that writes a root, with
+        no special branch. See docs/plans/parallelization/03-...
+        """
+        import fsspec
+        import json as _json
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+
+        cap = (((environment.process_types or {}).get(self.type) or {})
+               .get("schema", {}) or {}).get("x-fragmentable")
+        params = self.parameters  # storage URLs
+        if cap in ("per_part", "parts-only"):
+            per_part = True
+        elif cap == "either":
+            per_part = bool(isinstance(params, dict) and params.get("per_part"))
+        else:
+            per_part = False
+        if not per_part:
+            return None
+
+        info_urls = _collect_info_json_urls(params)
+        if not info_urls:
+            return None
+
+        storage_base = await get_storage_base_url(db, process.project_id)
+        storage_options = await get_fsspec_storage_options(db, process.project_id)
+        fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
+        # End the read transaction before the synchronous storage reads (same discipline
+        # as _create_outputs / _completion_marker_present).
+        await db.commit()
+
+        manifests = {}
+        for url in info_urls:
+            with fs.open(url.split('://', 1)[1], 'r') as f:
+                manifests[url] = _json.load(f)
+
+        part_names = set()
+        for manifest in manifests.values():
+            part_names |= set((manifest.get("parts") or {}).keys())
+        if not part_names:
+            return None  # no parts in any input → degenerate whole run (writes a root)
+
+        return [(f"parts/{slug}", _narrow_params(params, manifests, slug))
+                for slug in sorted(part_names)]
+
+    async def _assemble_fragments(self, db: AsyncSession, process: "Process", fragments):
+        """Derive each fragment's state from its commit marker and assemble outputs.
+
+        Once the batch pod is terminal, a fragment is DONE iff its commit marker
+        (`processes/{id}/{version}/fragments/{slug}.json`, written last+atomically by
+        the runner) is present, else FAILED — sound because of that commit discipline.
+        Then, for each output dataset dir, the DONE fragments' per-part `index.json`
+        markers are merged (generic, process-agnostic: scalars by equality, `files`/
+        `parts` maps unioned, conflicting leaf → hard error) into the canonical
+        `info.json`, and a Dataset row is created. A rootless dataset is just the case
+        where no root marker contributed, so the top-level `files` map is absent/empty.
+        This replaces `_create_outputs` for a fanned-out version. Sets fragment states
+        in the DB; the caller rolls the version state up via update_state.
+        """
+        from backend.models import Dataset
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+        import fsspec
+        import json as _json
+        import logging
+
+        logger = logging.getLogger(__name__)
+
+        storage_base = await get_storage_base_url(db, process.project_id)
+        storage_options = await get_fsspec_storage_options(db, process.project_id)
+        fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
+        await db.commit()  # free the pooled connection before the synchronous storage IO
+
+        # 1. Per-fragment state from commit-marker presence.
+        done_slugs = set()
+        for fragment in fragments:
+            pp = fragment.part_path
+            slug = pp.split("/", 1)[1] if "/" in pp else pp
+            marker = f"{storage_base}/processes/{process.id}/{self.version}/fragments/{slug}.json"
+            present = fs.exists(marker.split('://', 1)[1])
+            fragment.state = ProcessState.DONE if present else ProcessState.FAILED
+            db.add(fragment)
+            if present:
+                done_slugs.add(slug)
+        await db.commit()
+        logger.info(f"Fragment states derived: {len(done_slugs)}/{len(fragments)} DONE")
+
+        # 2. Merge the DONE fragments' per-part markers into each output's info.json.
+        datasets_prefix = f"{storage_base}/processes/{process.id}/{self.version}/datasets/"
+        bucket_and_path = datasets_prefix.split('://', 1)[1]
+        try:
+            dirs = fs.ls(bucket_and_path, detail=True)
+        except FileNotFoundError:
+            dirs = []
+
+        for dir_info in [d for d in dirs if d.get('type') == 'directory']:
+            dataset_dir = dir_info['name']
+            dataset_id = dataset_dir.rstrip('/').split('/')[-1]
+            parts_dir = f"{dataset_dir}/parts"
+            try:
+                marker_items = fs.ls(parts_dir, detail=True)
+            except FileNotFoundError:
+                marker_items = []
+            marker_paths = sorted(
+                m['name'] for m in marker_items
+                if m.get('type') != 'directory' and m['name'].endswith('.index.json'))
+
+            merged = None
+            for mp in marker_paths:
+                slug_of = mp.split('/')[-1][:-len('.index.json')]
+                if slug_of not in done_slugs:
+                    continue  # never merge a FAILED/partial fragment's marker
+                with fs.open(mp, 'r') as f:
+                    marker = _json.load(f)
+                merged = marker if merged is None else _merge_fragment_json(merged, marker)
+
+            if merged is None:
+                continue  # no DONE fragment contributed to this output dir
+
+            # Write the canonical merged manifest and register the dataset (idempotent).
+            info_path = f"{dataset_dir}/info.json"
+            with fs.open(info_path, 'w') as f:
+                _json.dump(merged, f, indent=2)
+
+            existing = (await db.execute(
+                select(Dataset).where(Dataset.id == dataset_id))).scalar_one_or_none()
+            if existing:
+                continue
+            db.add(Dataset(
+                id=dataset_id,
+                mime_type=merged.get("mime_type"),
+                process_id=process.id,
+                process_name=process.name,
+                process_version_id=self.id,
+                dataset_name=merged.get("dataset_name"),
+                project_id=process.project_id,
+                parts={"files": merged.get("files", {}), "parts": merged.get("parts", {})},
+            ))
+            logger.info(f"Assembled dataset {dataset_id} ('{merged.get('dataset_name')}') "
+                        f"from {len(done_slugs)} fragment(s)")
+        await db.commit()
 
     async def _create_outputs(self, db: AsyncSession, process: "Process", process_version: "ProcessVersion"):
         """Create output dataset records by reading info.json from storage bucket.

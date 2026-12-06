@@ -67,8 +67,42 @@ class Dataset(Base):
             "dataset_name": self.dataset_name,
             "project_id": self.project_id,
             "parts": parts,
-            "url": url
+            "url": url,
+            # The dataset's info.json manifest URL — the uniform input reference for
+            # both rooted and rootless datasets (docs/plans/parallelization/
+            # architecture/rootless-datasets.md "The url field"). Always present even
+            # when `url` (the root file) is null, embeds the dataset id (so dependency
+            # extraction still resolves it), and IS the manifest the coordinator reads
+            # to enumerate parts at fan-out. Derived from any part file URL (they all
+            # live under the same `/datasets/{id}/` dir); null only if the dataset has
+            # no files at all.
+            "info_url": self._derive_info_url(parts),
         }
+
+    def _derive_info_url(self, parts):
+        """The `.../datasets/{id}/info.json` URL, derived from any file URL in `parts`.
+
+        `parts` is the URL-translated map (HTTP `/files/...` for the frontend, or
+        storage URLs for pods), so the returned info.json URL carries the same scheme.
+        """
+        marker = f"/datasets/{self.id}/"
+
+        def find(obj):
+            if isinstance(obj, str):
+                return (obj.split(marker)[0] + marker + "info.json") if marker in obj else None
+            if isinstance(obj, dict):
+                for value in obj.values():
+                    found = find(value)
+                    if found:
+                        return found
+            elif isinstance(obj, list):
+                for value in obj:
+                    found = find(value)
+                    if found:
+                        return found
+            return None
+
+        return find(parts)
 
     @classmethod
     async def resolve_dependencies(cls, db: AsyncSession, dependencies: list) -> list:
