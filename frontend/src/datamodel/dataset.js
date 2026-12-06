@@ -330,8 +330,10 @@ export class Dataset {
   getParts() {
     const partPaths = [];
 
-    // Check if new format (has "files" and "parts" keys) or old format
-    const isNewFormat = this.parts.files !== undefined && this.parts.parts !== undefined;
+    // New format is identified by the nested "parts" key. Detection must NOT
+    // depend on the top-level "files" map: a rootless dataset omits it but is
+    // still new format (parts populated, no root file).
+    const isNewFormat = this.parts.parts !== undefined;
     const partsToTraverse = isNewFormat ? this.parts.parts : this.parts;
 
     const traverse = (obj, prefix = '') => {
@@ -355,8 +357,9 @@ export class Dataset {
       return this.metadata.parts;
     }
 
-    // Check if new format or old format
-    const isNewFormat = this.metadata.parts.files !== undefined && this.metadata.parts.parts !== undefined;
+    // New format is identified by the nested "parts" key (see getParts): a
+    // rootless dataset omits the top-level "files" map but is still new format.
+    const isNewFormat = this.metadata.parts.parts !== undefined;
     const partsDict = isNewFormat ? this.metadata.parts.parts : this.metadata.parts;
 
     // Navigate nested parts structure
@@ -371,6 +374,25 @@ export class Dataset {
     }
 
     return current;
+  }
+
+  // New-format datasets carry a nested "parts" map (possibly empty). Old-format
+  // datasets don't. This matches the detection in getParts/_getPartMetadata.
+  _isNewFormat() {
+    return !!(this.metadata.parts && this.metadata.parts.parts !== undefined);
+  }
+
+  // Does the whole-survey root expose a file of this mime type? False for a
+  // rootless dataset (parts populated, top-level "files" map absent/empty).
+  _hasRootFile(mimeType) {
+    const files = this.metadata.parts && this.metadata.parts.files;
+    return !!(files && files[mimeType]);
+  }
+
+  // True when the "all"/root view must be assembled from parts because there is
+  // no root file of the given mime type (rootless dataset) yet parts exist.
+  _isRootless(mimeType) {
+    return this._isNewFormat() && !this._hasRootFile(mimeType) && this.getParts().length > 0;
   }
 
   async getGeography(partPath = "all") {
@@ -422,9 +444,24 @@ export class Dataset {
         await putInCache('geography', cacheKey, { geography: merged });
         return merged;
       }
+
+      // Rootless fallback: there is no root geography file, so assemble the
+      // whole survey by driving every part to completion and merging (reusing
+      // the same _mergePartGeographies primitive as the all-cached fast path).
+      if (this._isRootless('application/geo+json')) {
+        const partGeographiesFetched = [];
+        for (const path of partPaths) {
+          const geography = await this.getGeography(path);
+          if (geography) partGeographiesFetched.push({ path, geography });
+        }
+        const merged = this._mergePartGeographies(partGeographiesFetched);
+        this._geographyCache[cacheKey] = merged;
+        await putInCache('geography', cacheKey, { geography: merged });
+        return merged;
+      }
     }
 
-    // Fetch from API
+    // Fetch from API (root fast path — only reached when a root file exists)
     const geography = await this._fetchGeography(partPath);
     this._geographyCache[cacheKey] = geography;
     await putInCache('geography', cacheKey, { geography });
@@ -559,9 +596,25 @@ export class JsonDataset extends Dataset {
         await putInCache('data', cacheKey, { data: merged });
         return merged;
       }
+
+      // Rootless fallback: no root data file → assemble the whole survey by
+      // driving every part to completion and merging (reusing _mergePartData).
+      if (this._isRootless(this.mimeType)) {
+        const partDatasetsFetched = [];
+        for (const path of partPaths) {
+          const data = await this.fetchData(path);
+          if (data) partDatasetsFetched.push({ path, data });
+        }
+        if (partDatasetsFetched.length === 0) return null;
+        const merged = this._mergePartData(partDatasetsFetched);
+        this._dataCache[cacheKey] = merged;
+        this._cachedData = merged;
+        await putInCache('data', cacheKey, { data: merged });
+        return merged;
+      }
     }
 
-    // Fetch from API
+    // Fetch from API (root fast path — only reached when a root file exists)
     const data = await this._fetchData(partPath);
     this._dataCache[cacheKey] = data;
     this._cachedData = data;
@@ -725,8 +778,28 @@ export class XyzDataset extends Dataset {
     // Note: For XYZ datasets, we don't try to extract/merge from cache
     // because the XYZ object needs to be complete for proper structure
 
-    // Fetch from API
-    const { xyzObj, binary } = await this._fetchData(partPath);
+    // Rootless fallback: no root msgpack file → fetch every part and merge them
+    // with the XYZ merge constructor (new XYZ(...xyzObjs) → _mergeXYZObjects).
+    if (partPath === "all" && this._isRootless(this.mimeType)) {
+      const partPaths = this.getParts();
+      const xyzObjs = [];
+      for (const path of partPaths) {
+        const obj = await this.fetchData(path);
+        if (obj) xyzObjs.push(obj);
+      }
+      if (xyzObjs.length === 0) return null;
+      const merged = new XYZ(...xyzObjs);
+      // Merged "all" has no single binary; keep it in-memory only (each part's
+      // binary is already persisted by the recursive fetchData(path) calls).
+      this._dataCache[cacheKey] = merged;
+      this._applyCachedData(merged);
+      return merged;
+    }
+
+    // Fetch from API (root fast path — only reached when a root file exists)
+    const result = await this._fetchData(partPath);
+    if (!result) return null;
+    const { xyzObj, binary } = result;
     this._dataCache[cacheKey] = xyzObj;
     // Store the raw binary msgpack for caching (avoids BigInt serialization issues)
     await putInCache('data', cacheKey, { binary: binary });
@@ -830,10 +903,15 @@ export class MagDataset extends Dataset {
     }
 
     // Note: Like XyzDataset, we don't try to extract/merge from cache
-    // because the MagData object needs to be complete for proper structure
+    // because the MagData object needs to be complete for proper structure.
+    // MagData has no JS merge constructor, so a rootless whole-survey view has
+    // nothing to assemble from — _fetchData returns null below and we render
+    // nothing gracefully (per-part views are unaffected).
 
-    // Fetch from API
-    const { magDataObj, binary } = await this._fetchData(partPath);
+    // Fetch from API (root fast path — only reached when a root file exists)
+    const result = await this._fetchData(partPath);
+    if (!result) return null;
+    const { magDataObj, binary } = result;
     this._dataCache[cacheKey] = magDataObj;
     // Store the raw binary msgpack for caching
     await putInCache('data', cacheKey, { binary: binary });

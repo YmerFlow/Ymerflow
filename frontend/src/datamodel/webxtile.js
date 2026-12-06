@@ -232,7 +232,12 @@ export class WebxtileDataset extends Dataset {
     try {
       const partMetadata = this._getPartMetadata('all');
       const url = partMetadata?.files?.[this.mimeType];
-      if (!url) throw new Error('No webxtile URL found in dataset metadata');
+      if (!url) {
+        // Rootless webxtile: there is no root tile to open, and no browser-side
+        // tile assembly exists (subplan 02, decision 1). Render nothing at the
+        // whole-survey level rather than throwing; per-part views are unaffected.
+        return;
+      }
       this._loader = new WebxtileLoader(url, {
         dbName:  `webxtile-${cacheNamespace()}-${this.id}`,
         acquire: acquireFetchSlot,

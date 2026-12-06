@@ -202,6 +202,11 @@ async def get_dataset_part_data(
             mime_type = part_info.get("mime_type", dataset.mime_type)
 
     if not part_file_url:
+        if part_path == "":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has no root — it is rootless; fetch a part instead."
+            )
         raise HTTPException(status_code=404, detail="Part data not found")
 
     storage_options = await get_fsspec_storage_options(db, dataset.project_id)
@@ -269,6 +274,11 @@ async def get_dataset_part_geography(
             part_geography_url = part_info.get("geography_url")
 
     if not part_geography_url:
+        if part_path == "":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has no root — it is rootless; fetch a part instead."
+            )
         raise HTTPException(status_code=404, detail="Part geography not found")
 
     storage_options = await get_fsspec_storage_options(db, dataset.project_id)

@@ -234,8 +234,20 @@ export class XYZ {
     for (const key of flightlineKeys) {
       // Find first XYZ that has this column to determine array type
       const sampleXYZ = xyzArray.find(xyz => xyz.flightlines[key]);
-      if (sampleXYZ) {
-        const sample = sampleXYZ.flightlines[key];
+      if (!sampleXYZ) continue;
+      const sample = sampleXYZ.flightlines[key];
+
+      // The Line column is NOT copied from the sources — it is fully recomputed
+      // below to hold the per-source part index. In real part data it is a plain
+      // Object/Array (not a TypedArray), so allocate a numeric typed array for the
+      // integer indices rather than cloning its non-typed constructor (which would
+      // produce something without a .set and crash the copy loop).
+      if (key === 'Line') {
+        mergedFlightlines[key] = new Float64Array(totalLength);
+        continue;
+      }
+
+      if (ArrayBuffer.isView(sample)) {
         const ArrayType = sample.constructor;
         const mergedArray = new ArrayType(totalLength);
 
@@ -245,6 +257,9 @@ export class XYZ {
         }
 
         mergedFlightlines[key] = mergedArray;
+      } else {
+        // Non-typed column (plain Array/Object) — merge element-wise into a plain Array.
+        mergedFlightlines[key] = new Array(totalLength);
       }
     }
 
@@ -282,10 +297,17 @@ export class XYZ {
 
       // Copy flightline data (only for columns that exist in this XYZ)
       for (const key of flightlineKeys) {
-        if (xyz.flightlines[key]) {
-          mergedFlightlines[key].set(xyz.flightlines[key], offset);
+        // Line is recomputed below (per-source index), never copied from source.
+        if (key === 'Line') continue;
+        const src = xyz.flightlines[key];
+        if (!src) continue; // column absent in this XYZ → remains NaN (already filled)
+        const dst = mergedFlightlines[key];
+        if (ArrayBuffer.isView(dst) && ArrayBuffer.isView(src)) {
+          dst.set(src, offset);
+        } else {
+          // Non-typed column: element-wise copy.
+          for (let i = 0; i < length; i++) dst[offset + i] = src[i];
         }
-        // If column doesn't exist in this XYZ, it remains NaN (already filled)
       }
 
       // Update Line column to track flightline index
