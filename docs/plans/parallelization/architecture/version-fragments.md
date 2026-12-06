@@ -73,12 +73,14 @@ exist; `parallelism` only decides how many pods run them.
 
 ## Identity
 
-A version fragment's **stored identity is its content key** —
-`hash(process_type, environment image digest, non-fragment parameters,
-input-part-URL-set)` — not the version that requested it. See
-[`fragment-store.md`](./fragment-store.md) for the key and the store it indexes; a
-`ProcessVersion` references its fragments by key. Within a version, a fragment is
-*addressed* by `part_path` for fan-out.
+A version fragment's **stored identity is its content key** — the **canonical hash
+of its per-fragment process-spec document** (the env + process-type + parameters
+doc, whose dataset parameters reference files by content-addressed URL). That single
+hash folds in the process code, the non-fragment parameters, and the fragment's
+input-part URLs with no separate tuple to assemble — and the identity is the key,
+**not** the version that requested it. See [`fragment-store.md`](./fragment-store.md)
+for the key and the store it indexes; a `ProcessVersion` references its fragments by
+key. Within a version, a fragment is *addressed* by `part_path` for fan-out.
 
 `part_path` is the path of the part within the dataset layout — `root` for the
 whole dataset, `parts/<flightline>` for a line part. **The root is not special**:
@@ -87,11 +89,18 @@ needs no sentinel and no special handling — it is the fragment at `part_path =
 root`.
 
 A **batch** owns a single Kubernetes Job and is identified by the UUID the
-coordinator mints for it (also the per-attempt dir name in the store layout; see
-[`fragment-store.md`](./fragment-store.md)). A launched fragment belongs to one
-batch; a linked or attached fragment belongs to none. Batch membership is
-recomputed fresh each time a version is realised — it is an execution grouping,
-not stable identity, so nothing downstream references a batch.
+coordinator mints for it. That UUID is used **verbatim as the Job name** and as the
+per-attempt `{batch_id}` dir in the store layout (see
+[`fragment-store.md`](./fragment-store.md)), so k8s, storage and the DB all key the
+batch by one id. Identity therefore lives in k8s **metadata, not the name**:
+selectable **labels** (`project_id`, `process_id`, `version`, `batch_index`) drive
+the orphan-sweep selector and `kubectl -l …`, while human-readable **annotations**
+(`project_name`, `process_name`) are never selected on (so their charset/length is
+unconstrained). This replaces today's `process-{id}-v{version}` name scheme — anything
+that parsed the old name reads a label or the DB instead. A launched fragment belongs
+to one batch; a linked or attached fragment belongs to none. Batch membership is
+recomputed fresh each time a version is realised — it is an execution grouping, not
+stable identity, so nothing downstream references a batch.
 
 ## Parallelism and batching
 

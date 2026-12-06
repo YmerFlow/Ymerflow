@@ -52,9 +52,10 @@ The determinants it therefore folds in:
   URL, so present-vs-absent changes the key.
 
 Deliberately **not in the document**, hence excluded: the resource requests (`cpu`,
-`memory`, `parallelism`). They do not affect output — and excluding them is exactly
-what makes "re-run with more memory" resolve to the **same** key, retrying the failed
-fragment rather than forking a new one (see Retry).
+`memory`, `parallelism`, and the whole-run `deadline`). None affect output — and
+excluding them is exactly what makes "re-run with more memory" (or a longer deadline)
+resolve to the **same** key, retrying the failed fragment rather than forking a new
+one (see Retry).
 
 **Per-fragment narrowing** is the one subtlety. The version-level spec references
 each dataset by its `info.json` URL (the manifest); at fan-out the coordinator

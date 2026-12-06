@@ -2,8 +2,8 @@
 
 Part of the survey-parallelization architecture. This document specifies **how a
 re-run of a fragmentable process decides which fragments to recompute and which
-to reuse from the previous version**. It is referenced by the parallelization
-plan; it is not itself a plan.
+to reuse from the content-addressed fragment store**. It is referenced by the
+parallelization plan; it is not itself a plan.
 
 Related architecture docs (siblings): the [content-addressed fragment
 store](./fragment-store.md) (the foundation — fragment identity, the link / attach
@@ -34,7 +34,8 @@ decides *how many pods* they run on. This document is only about the former.
 
 The goal of reuse: when the user changes one thing (e.g. edits two flightlines),
 only the affected fragments recompute; the rest are **linked, not copied** — the
-new version references the previous version's output bytes in place.
+new version references an existing store entry's output bytes in place (a prior
+run's, not necessarily the immediately previous version's).
 
 ## The fragment universe
 
@@ -66,12 +67,28 @@ unique URL and is never overwritten (UUID dataset dirs under versioned paths; se
 
 > **same URL ⟺ same bytes.**
 
-Every multi-part producer in the system — a fragmentable process *and* the
-manual-edit tooling — **links unchanged parts by reusing their prior URL** and
-mints new URLs only for the parts whose content actually changed. A linked part
-keeps the **original producer's URL** (where the bytes were first written); it is
-not rewritten under the new dataset's prefix, and it is never a "see previous
-version" indirection. The new `info.json` simply lists the prior URL.
+This signal is consumed two ways, and the difference matters:
+
+- **Fragmentable process outputs — reuse is coordinator-driven, not
+  producer-driven.** A fragmentable `run()` only ever writes its *own* part; it
+  never inspects prior versions and never decides "this part is unchanged, link
+  it". Reuse happens one level up — the coordinator resolves each fragment's
+  content key against the store and, on a `DONE` hit, references that entry's
+  output URLs directly (see [`fragment-store.md`](./fragment-store.md)). So an
+  unchanged fragment is simply never re-run, and no producer-side "emit the prior
+  URL" step exists.
+- **Hand-constructed multi-part datasets — the producer links by URL.** Where a
+  dataset is assembled by hand rather than by a fragmentable fan-out, the code that
+  builds it **must link unchanged parts by reusing their prior URL** and mint new
+  URLs only for parts whose content actually changed. The two cases are a
+  **whole-dataset process that passes parts through** (e.g. `join`'s concat path,
+  whose `run()` copies the input's part URLs verbatim into its output manifest) and
+  the **manual-edit dataset**, built frontend-side via the dataset-construction
+  endpoint by choosing which part URLs to carry forward.
+
+A linked part keeps the **original producer's URL** (where the bytes were first
+written); it is not rewritten under the new dataset's prefix, and it is never a
+"see previous version" indirection. The new `info.json` simply lists the prior URL.
 
 Because of this, URL stability propagates through the whole DAG: editing two
 flightlines changes exactly two URLs in the edit dataset, which flips exactly two
@@ -83,8 +100,10 @@ so on. No content hashing is required anywhere — URL equality is the signal.
 A fragment's inputs determine its output: the **set of input part URLs it
 consumes** (across all dataset parameters), the process's non-fragment
 parameters, and the process code (type + environment image digest). These form
-its **content key** (hashed; see [`fragment-store.md`](./fragment-store.md)). A
-fragment is not owned by a version — it is an entry in a content-addressed
+its **content key** — in practice the **canonical hash of the per-fragment
+process-spec document**, which already contains exactly these determinants (see
+[`fragment-store.md`](./fragment-store.md)), so there is no separate tuple to
+assemble. A fragment is not owned by a version — it is an entry in a content-addressed
 **fragment store**, so a re-run **resolves each fragment's key against that
 store** rather than diffing against the immediately previous version.
 
@@ -158,8 +177,9 @@ A processing step over a 200-flightline survey, with a manual-edit parameter:
 
 - **v1:** no edits. The edit parameter is empty (no parts). All 200 fragments
   run. Each version fragment records the survey part URLs it consumed.
-- **v2:** the user edits flightlines `L050` and `L137`. The edit tooling produces
-  a new edit dataset that links the 198 unchanged edit-parts to their v1 URLs and
+- **v2:** the user edits flightlines `L050` and `L137`. The frontend edit flow
+  (the dataset-construction endpoint) produces a new edit dataset that links the
+  198 unchanged edit-parts to their v1 URLs and
   writes new URLs only for `L050` and `L137` (in fact, in v1 those parts were
   empty, so present-vs-absent already differs).
 - Change detection: non-fragment parameters unchanged; the survey parameter's
@@ -174,6 +194,6 @@ A processing step over a 200-flightline survey, with a manual-edit parameter:
   rather than recomputing. The remaining 197 link to `DONE` entries. So v3 launches
   one new fragment (`L200`) and shares v2's two in-flight ones — the edit of
   `L200` proceeds without waiting for, duplicating, or clobbering the `L050`/`L137`
-  work. (This relies on the edit tooling chaining each edit dataset off the
+  work. (This relies on the frontend edit flow chaining each edit dataset off the
   previous one — the link-forward rule of "URL identity is content identity"
   above — so edits accumulate rather than one edit dropping another's.)
