@@ -395,6 +395,19 @@ export class Dataset {
     return this._isNewFormat() && !this._hasRootFile(mimeType) && this.getParts().length > 0;
   }
 
+  // A gridded (overlapping) rootless dataset: at least one part carries a
+  // `gridding` block (grid-split, plan 07 — parts are overlapping UTM grid cells,
+  // each recording its core bbox). Because the cells OVERLAP, the naive
+  // whole-survey part-merge (plan 02) would double-count soundings in the halos,
+  // so there is no valid "all" view: the UI shows per-cell parts only, and a
+  // blended whole comes from running join (plan 08), not from a view-time merge.
+  _isGridded() {
+    return this.getParts().some(path => {
+      const meta = this._getPartMetadata(path);
+      return !!(meta && meta.gridding);
+    });
+  }
+
   async getGeography(partPath = "all") {
     const cacheKey = `${this.id}-${partPath}`;
 
@@ -424,6 +437,11 @@ export class Dataset {
 
     // Try to merge parts into "all" if all parts are cached
     if (partPath === "all") {
+      // Gridded (overlapping) datasets have no valid naive whole-survey merge —
+      // the overlapping cells would double-count (plan 07). Offer per-cell views
+      // only; a blended whole comes from join (plan 08), never a view-time merge.
+      if (this._isGridded()) return null;
+
       const partPaths = this.getParts();
       const partGeographies = [];
       let allPartsAvailable = true;
@@ -777,6 +795,11 @@ export class XyzDataset extends Dataset {
 
     // Note: For XYZ datasets, we don't try to extract/merge from cache
     // because the XYZ object needs to be complete for proper structure
+
+    // Gridded (overlapping) datasets have no valid naive whole-survey merge — the
+    // overlapping cells would double-count (plan 07). No "all" view; per-cell views
+    // work normally, and a blended whole comes from join (plan 08).
+    if (partPath === "all" && this._isGridded()) return null;
 
     // Rootless fallback: no root msgpack file → fetch every part and merge them
     // with the XYZ merge constructor (new XYZ(...xyzObjs) → _mergeXYZObjects).
