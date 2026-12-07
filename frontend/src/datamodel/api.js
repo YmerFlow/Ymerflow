@@ -395,6 +395,16 @@ export async function getDataset(datasetId, projectId) {
   return response.data;
 }
 
+// Register a dataset from its client representation (the write-side inverse of getDataset).
+// `representation` is { dataset_name?, mime_type, parts: { files?, parts: {...} } }. The
+// backend writes only the info.json manifest (no byte copy) and returns the dataset with its
+// `info_url` — the reference a caller sets as a step input. Subplan 09's manual-edit flow
+// assembles a rootless parts dataset (one diff part per edited line) and posts it here.
+export async function createDataset(representation, projectId) {
+  const response = await apiClient.post(`/projects/${projectId}/datasets`, representation);
+  return response.data;
+}
+
 export async function searchDatasets(search = "", completedOnly = true, projectId = null) {
   const response = await apiClient.get(`/projects/${projectId}/datasets`, {
     params: {

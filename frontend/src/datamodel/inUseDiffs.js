@@ -138,20 +138,48 @@ export function inUseDiffReducer(state, action) {
   }
 }
 
-// Both save-point libraries (ymerflow filters/save_point.py, emerald diff.py) mark their
-// manual-edit `diff` parameter with this URL media type. A step is a save point iff its
-// schema declares a `diff` parameter carrying it.
+// The OLD single-file marker: both save-point libraries used to mark their manual-edit
+// `diff` parameter with this URL media type (a whole-survey diff file). Kept so a version
+// pinning an OLD environment still works (decision 4, backward compatibility).
 const MANUAL_EDIT_MEDIA_TYPE = 'application/x-geophysics-xyz-model';
 
-// Whether the step keyed `key` is a save point: its entry in the process type's `steps`
-// schema has a `diff` parameter marked with MANUAL_EDIT_MEDIA_TYPE. `schema` is the process
-// type's JSON schema, whose steps live at properties.steps.items.anyOf, one single-key
-// object per step type { "<step key>": { properties: { diff, ... } } }.
-function stepIsSavePoint(schema, key) {
+// The NEW marker (subplan 09, decision 5): the `diff` is a DATASET — one diff part per
+// edited flightline — with its own distinct main mime type, separate from model/data, so a
+// one-line edit re-keys only that line's fragment downstream. The edit dataset carries this
+// as its `mime_type`; the `diff` param requires it via `x-target-mediatypes`.
+export const XYZ_DIFF_MEDIA_TYPE = 'application/x-aarhusxyz-diff-msgpack';
+
+// The `diff` schema of the step keyed `key` within the process type's `steps` schema, or
+// null if `key` has no `diff`. `schema` is the process type's JSON schema, whose steps live
+// at properties.steps.items.anyOf, one single-key object per step type
+// { "<step key>": { properties: { diff, ... } } }.
+function stepDiffSchema(schema, key) {
   const anyOf = schema?.properties?.steps?.items?.anyOf;
-  if (!Array.isArray(anyOf)) return false;
+  if (!Array.isArray(anyOf)) return null;
   const alt = anyOf.find(a => a?.properties && key in a.properties);
-  return alt?.properties[key]?.properties?.diff?.['x-url-media-type'] === MANUAL_EDIT_MEDIA_TYPE;
+  return alt?.properties[key]?.properties?.diff ?? null;
+}
+
+// Which save-point edit form a step's `diff` parameter declares, or null if it is not a
+// save point: 'file' (OLD — a single whole-survey diff file, `x-url-media-type`) or
+// 'dataset' (NEW — a parts dataset requiring the xyz-diff mime, `x-format: dataset`).
+// The UI branches its edit flow on this (decision 4: old & new environments coexist).
+export function savePointDiffForm(schema, key) {
+  const diff = stepDiffSchema(schema, key);
+  if (!diff) return null;
+  if (diff['x-format'] === 'dataset') {
+    const spec = diff['x-target-mediatypes'];
+    const flat = Array.isArray(spec) ? spec.flat(Infinity) : [];
+    return flat.includes(XYZ_DIFF_MEDIA_TYPE) ? 'dataset' : null;
+  }
+  if (diff['x-url-media-type'] === MANUAL_EDIT_MEDIA_TYPE) return 'file';
+  return null;
+}
+
+// Whether the step keyed `key` is a save point: its `diff` parameter carries either the old
+// single-file marker or the new xyz-diff dataset marker.
+function stepIsSavePoint(schema, key) {
+  return savePointDiffForm(schema, key) != null;
 }
 
 // A pipeline's save point for one dataset: the entry of `steps` whose `name` arg is that
@@ -278,4 +306,90 @@ export function buildDiffColumns(datasetDiff) {
     layerData[`InUse_${channel}`] = gateMap;
   }
   return { applyIdx, layerData };
+}
+
+// ── Per-line partition (subplan 09) ──────────────────────────────────────────
+// An in-memory diff is keyed by GLOBAL sounding index (inUseEdits.globalSoundingIndex,
+// through each part's apply_idx). To make it a parts dataset — one diff part per edited
+// flightline, each with `apply_idx` positional WITHIN that part (decision 1) — it is split
+// by line: for each edited sounding, find its part slug and its local row within that part.
+
+// A global-index → { slug, local } lookup from each part's apply_idx (the global indices of
+// that part's soundings, in part order). `partApplyIdx` is { [slug]: ArrayLike } from the
+// edited (save-point output) dataset's parts; local is the position within the part.
+export function globalToPartIndex(partApplyIdx) {
+  const map = new Map();
+  for (const [slug, applyIdx] of Object.entries(partApplyIdx)) {
+    for (let local = 0; local < applyIdx.length; local++) {
+      map.set(Number(applyIdx[local]), { slug, local });
+    }
+  }
+  return map;
+}
+
+// Split a global-keyed in-memory diff into per-slug, LOCAL-keyed diffs (decision 1).
+// `globalIndex` is globalToPartIndex(...). Returns { bySlug: { [slug]: datasetDiff }, dropped }
+// where each per-slug datasetDiff is { [channel]: Map<gateKey, Map<localRow, 0|1>> }; a global
+// index in no part lands in `dropped` (it should not happen — edits only touch real soundings).
+export function partitionDiffByLine(datasetDiff, globalIndex) {
+  const bySlug = {};
+  const dropped = [];
+  for (const [channel, channelMap] of Object.entries(datasetDiff)) {
+    for (const [gateKey, soundingMap] of channelMap.entries()) {
+      for (const [globalIdx, value] of soundingMap.entries()) {
+        const loc = globalIndex.get(Number(globalIdx));
+        if (!loc) { dropped.push(Number(globalIdx)); continue; }
+        const ds = bySlug[loc.slug] ?? (bySlug[loc.slug] = {});
+        const cm = ds[channel] ?? (ds[channel] = new Map());
+        let sm = cm.get(gateKey);
+        if (!sm) { sm = new Map(); cm.set(gateKey, sm); }
+        sm.set(loc.local, value);
+      }
+    }
+  }
+  return { bySlug, dropped };
+}
+
+// The inverse: merge per-line LOCAL-keyed diffs (each from diffFromColumns of a diff part)
+// into one GLOBAL-keyed in-memory diff, remapping each part's local rows to global via that
+// part's apply_idx. `perLine` is { [slug]: datasetDiff (local-keyed) }, `partApplyIdx` is
+// { [slug]: ArrayLike } from the edited dataset's parts. Used to load a saved parts-dataset
+// edit back into the editor.
+export function mergePerLineDiffs(perLine, partApplyIdx) {
+  const out = {};
+  for (const [slug, localDiff] of Object.entries(perLine)) {
+    const applyIdx = partApplyIdx[slug];
+    for (const [channel, channelMap] of Object.entries(localDiff)) {
+      let cm = out[channel];
+      if (!cm) { cm = new Map(); out[channel] = cm; }
+      for (const [gateKey, soundingMap] of channelMap.entries()) {
+        let sm = cm.get(gateKey);
+        if (!sm) { sm = new Map(); cm.set(gateKey, sm); }
+        for (const [local, value] of soundingMap.entries()) {
+          sm.set(applyIdx ? Number(applyIdx[local]) : Number(local), value);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Deep equality of two datasetDiffs ({ [channel]: Map<gateKey, Map<index, 0|1>> }). Used to
+// decide whether a line's edit is UNCHANGED from the previous edit dataset — if so its prior
+// part URL is reused (link), so the line's fragment is not re-keyed (chaining / reuse).
+export function datasetDiffEqual(a, b) {
+  const ca = Object.keys(a), cb = Object.keys(b);
+  if (ca.length !== cb.length) return false;
+  for (const channel of ca) {
+    const ma = a[channel], mb = b[channel];
+    if (!mb || ma.size !== mb.size) return false;
+    for (const [gateKey, sa] of ma.entries()) {
+      const sb = mb.get(gateKey);
+      if (!sb || sa.size !== sb.size) return false;
+      for (const [index, value] of sa.entries()) {
+        if (sb.get(index) !== value) return false;
+      }
+    }
+  }
+  return true;
 }

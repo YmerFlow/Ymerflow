@@ -1,19 +1,121 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, cast, String
 from sqlalchemy.orm import selectinload
 import asyncio
+import json
 import mimetypes
 import re
 import fsspec
 
 from backend.database import get_db
-from backend.models import Dataset, ProcessVersion, ProcessState
-from backend.services.auth_service import resolve_project_for_read, ProjectReadAccess, redact_project_id
-from backend.services.storage_service import get_fsspec_storage_options
+from backend.models import Dataset, Project, ProcessVersion, ProcessState
+from backend.services.auth_service import (
+    resolve_project_for_read, ProjectReadAccess, redact_project_id, require_project_member,
+)
+from backend.services.storage_service import (
+    get_fsspec_storage_options, get_storage_base_url, storage_url_to_http_url,
+    translate_urls_in_dict,
+)
 
 router = APIRouter(tags=["Datasets"])
+
+
+def _collect_urls(obj, found):
+    """Every string in `obj` that looks like a file URL (HTTP `/files/` or `scheme://`)."""
+    if isinstance(obj, str):
+        if obj.startswith(("http://", "https://")) or "://" in obj:
+            found.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_urls(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_urls(v, found)
+
+
+@router.post("/projects/{project_id}/datasets", operation_id="create_dataset",
+             summary="Register a dataset from its representation (manifest only)")
+async def create_dataset(
+    representation: dict = Body(...),
+    project: Project = Depends(require_project_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """Register a dataset from its client representation — the write-side inverse of the
+    read path (``GET .../dataset/{id}``). The body is the same
+    ``{dataset_name?, mime_type, parts: {files?, parts: {...}}}`` map the read side serves,
+    so a caller can round-trip a (rootless) dataset: fetch its representation, edit the
+    parts map (choosing which part URLs to carry forward), and POST it back.
+
+    General-purpose; the manual-edit parts dataset (subplan 09) is its first caller. It
+    assembles the edit dataset frontend-side — linking the unchanged lines' prior part URLs
+    and minting new ones only for the edited lines — so a one-line edit re-keys only that
+    line's fragment downstream (docs/plans/parallelization/09-manual-edits-as-parts.md).
+
+    Manifest-only: this writes **just the ``info.json`` manifest** (rootless — ``parts``
+    populated, no root files) and inserts the ``Dataset`` row. **No bytes are copied** —
+    linked parts reference their prior URLs verbatim (write-once ⇒ same bytes). A fresh
+    ``id`` is minted and the process fields stay NULL (user-constructed, not a process
+    output). Light validation only: every referenced URL must resolve under THIS project's
+    own storage (cross-project / arbitrary URLs are rejected); no part bytes are read.
+    """
+    storage_base = await get_storage_base_url(db, project.id)
+    scheme = storage_base.split("://", 1)[0]
+
+    parts = representation.get("parts")
+    if not isinstance(parts, dict):
+        raise HTTPException(status_code=400, detail="'parts' must be an object.")
+    if not representation.get("mime_type"):
+        raise HTTPException(status_code=400, detail="'mime_type' is required.")
+
+    # Validate every referenced URL resolves under this project's own storage. Translate to
+    # storage form first (incoming URLs are the auth-free HTTP `/files/...` form), then require
+    # the project's storage_base prefix — rejecting cross-project / arbitrary URLs. No I/O.
+    urls = []
+    _collect_urls({"files": parts.get("files") or {}, "parts": parts.get("parts") or {}}, urls)
+    for http_url in urls:
+        stored = translate_urls_in_dict(http_url, to_storage=True, scheme=scheme)
+        if not stored.startswith(storage_base + "/"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Referenced URL is not under this project's storage: {http_url}")
+
+    try:
+        dataset = Dataset.from_representation(representation, project.id, scheme)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # The manifest the coordinator reads at fan-out (and `extract_dependencies` discovers):
+    # a user-constructed dataset lives at `{storage_base}/datasets/{id}/`, so its info.json
+    # URL carries `/datasets/{id}/info.json` like any other dataset reference.
+    info_storage_url = f"{storage_base}/datasets/{dataset.id}/info.json"
+    info = {
+        "id": dataset.id,
+        "mime_type": dataset.mime_type,
+        "dataset_name": dataset.dataset_name,
+        "files": dataset.parts.get("files", {}),   # rootless → {}
+        "parts": dataset.parts.get("parts", {}),
+    }
+
+    storage_options = await get_fsspec_storage_options(db, project.id)
+    # Free the pooled connection before the storage write (nothing DB-bound is held). The row
+    # insert below re-opens a transaction. See docs/plans/done/db-pool-commit-before-k8s-io.md.
+    await db.commit()
+
+    def _write():
+        with fsspec.open(info_storage_url, "w", **storage_options) as f:
+            json.dump(info, f, indent=2)
+    await asyncio.to_thread(_write)
+
+    db.add(dataset)
+    await db.commit()
+
+    response = dataset.to_dict()
+    # Linked parts point at prior dirs, so _derive_info_url can't find this dataset's own
+    # manifest — return the URL we actually wrote (the reference the caller sets as the diff).
+    response["info_url"] = storage_url_to_http_url(info_storage_url)
+    return response
 
 
 @router.get("/projects/{project_id}/datasets", operation_id="search_datasets", summary="Search for output datasets")

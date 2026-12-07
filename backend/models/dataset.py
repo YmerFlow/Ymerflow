@@ -12,9 +12,13 @@ class Dataset(Base):
 
     id = Column(String(255), primary_key=True, default=lambda: str(uuid.uuid4()))
     mime_type = Column(String(255), nullable=False)
-    process_id = Column(String(255), ForeignKey("processes.id", ondelete="CASCADE"), nullable=False, index=True)
-    process_name = Column(String(255), nullable=False, index=True)  # Denormalized for search
-    process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Nullable: a dataset registered through the construction endpoint (subplan 09 — a
+    # manual-edit parts dataset) is USER-constructed, not a process output, so it carries
+    # no process/version. Process-produced datasets still set all three. See
+    # docs/plans/parallelization/09-manual-edits-as-parts.md (decision 3).
+    process_id = Column(String(255), ForeignKey("processes.id", ondelete="CASCADE"), nullable=True, index=True)
+    process_name = Column(String(255), nullable=True, index=True)  # Denormalized for search
+    process_version_id = Column(Integer, ForeignKey("process_versions.id", ondelete="CASCADE"), nullable=True, index=True)
     dataset_name = Column(String(255), nullable=False, index=True)
     project_id = Column(String(255), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     # New: {files: {mime_type: url}, parts: {part_name: {files: {mime_type: url}}}} | Old: {part_name: {mime_type, file_url, geography_url}}
@@ -70,7 +74,8 @@ class Dataset(Base):
             "mime_type": self.mime_type,
             "process_id": self.process_id,
             "process_name": self.process_name,
-            "process_version": self.process_version.version,
+            # Null for a user-constructed dataset (no process version) — subplan 09.
+            "process_version": self.process_version.version if self.process_version else None,
             "dataset_name": self.dataset_name,
             "project_id": self.project_id,
             "parts": parts,
@@ -112,6 +117,52 @@ class Dataset(Base):
         return find(parts)
 
     @classmethod
+    def from_representation(cls, representation: dict, project_id: str, scheme: str) -> "Dataset":
+        """Build a user-constructed Dataset row from its client representation.
+
+        The write-side inverse of :meth:`to_dict` (subplan 09, decision 3). The body is
+        the same ``{dataset_name?, mime_type, parts: {files?, parts: {...}}}`` shape the
+        read side serves, so a caller can round-trip a (rootless) dataset: GET its
+        representation → edit the parts map → POST it back.
+
+        No bytes are copied and no storage is scanned — only the ``info.json`` manifest's
+        in-memory shape is assembled here (the router writes it to storage). Server-owned
+        fields are re-minted/ignored: a fresh ``id`` is assigned and ``process_id`` /
+        ``process_name`` / ``process_version_id`` stay NULL (this is user-constructed, not
+        a process output). Incoming ``/files/...`` HTTP URLs are translated back to
+        storage URLs (inverse of the read path) so the stored manifest matches every other
+        dataset on disk.
+
+        `representation["parts"]` is the client parts map (HTTP URLs); `scheme` is the
+        project backend's URL scheme (s3/gs/…) used for the HTTP→storage translation.
+        """
+        from backend.services.storage_service import translate_urls_in_dict
+
+        mime_type = representation.get("mime_type")
+        if not mime_type:
+            raise ValueError("A dataset representation must carry a 'mime_type'.")
+        parts = representation.get("parts")
+        if not isinstance(parts, dict):
+            raise ValueError("A dataset representation must carry a 'parts' object.")
+
+        # Normalize to the new-format {files, parts} shape and translate URLs to storage.
+        files = parts.get("files") or {}
+        child_parts = parts.get("parts") or {}
+        stored_parts = translate_urls_in_dict(
+            {"files": files, "parts": child_parts}, to_storage=True, scheme=scheme)
+
+        return cls(
+            id=str(uuid.uuid4()),
+            mime_type=mime_type,
+            process_id=None,
+            process_name=None,
+            process_version_id=None,
+            dataset_name=representation.get("dataset_name") or "dataset",
+            project_id=project_id,
+            parts=stored_parts,
+        )
+
+    @classmethod
     async def resolve_dependencies(cls, db: AsyncSession, dependencies: list) -> list:
         """Resolve dataset IDs to full dependency objects"""
         from sqlalchemy.orm import selectinload
@@ -127,7 +178,9 @@ class Dataset(Base):
                 result = await db.execute(stmt)
                 dataset = result.scalar_one_or_none()
 
-                if dataset:
+                # A user-constructed dataset (subplan 09) has no process_version, so it
+                # cannot be a lineage node — skip it rather than dereferencing None.
+                if dataset and dataset.process_version:
                     resolved.append({
                         "source_process_id": dataset.process_id,
                         "source_process_version": dataset.process_version.version,
