@@ -87,6 +87,42 @@ def _narrow_params(obj, manifests: dict, slug: str):
     return obj
 
 
+def _input_is_gridded(manifests: dict) -> bool:
+    """Whether any input part carries a `gridding.bbox` block (⟹ grid-split output).
+
+    grid-split (docs/plans/parallelization/07-grid-split.md) emits overlapping cell
+    parts, each with a per-part `gridding` block (`{bbox, margin}`). Join detects the
+    same shape the same way (`aem_processes.join_process`). The presence of a
+    `gridding.bbox` on any part is the self-describing marker that the input is gridded.
+    """
+    return any(
+        isinstance(p, dict) and (p.get("gridding") or {}).get("bbox")
+        for manifest in manifests.values()
+        for p in (manifest.get("parts") or {}).values())
+
+
+def _should_fan_out(cap, params, manifests: dict) -> bool:
+    """Decide whether a version fans out, from its type capability + per-run params +
+    already-read input manifests (docs/plans/parallelization/03 §1, cleanup plan §2.1).
+
+    `cap` is the process type's `x-fragmentable` capability declaration:
+
+    - **parts-only** (`"per_part"` / `"parts-only"`) → ALWAYS fans out.
+    - **either** (`"either"`) → the per-run `per_part` boolean param decides, defaulting
+      to WHOLE (one root fragment) when absent/false. BUT a GRIDDED input (any input part
+      carrying a `gridding.bbox` from grid-split) ALWAYS fans out per cell regardless of
+      that default — per-cell SCI fan-out is driven by the input shape, so the
+      whole-survey default only collapses the per-flightline case, not the gridded one.
+    - **whole-only / absent** (anything else) → NEVER fans out.
+    """
+    if cap in ("per_part", "parts-only"):
+        return True
+    if cap != "either":
+        return False
+    if isinstance(params, dict) and params.get("per_part"):
+        return True
+    return _input_is_gridded(manifests)
+
 
 def _canonical_task_doc(process_type: str, env_pin: str, narrowed_params) -> dict:
     """The per-fragment process-spec document whose hash is the fragment's content key.
@@ -1818,14 +1854,16 @@ class ProcessVersion(Base):
 
         A process type declares its fan-out capability as `x-fragmentable` in its
         schema (baked into environment.process_types): `per_part`/`parts-only` always
-        fans out; `either` reads a per-run `per_part` parameter; anything else
-        (whole-only / absent) never fans out. When fanning out, each dataset-valued
-        parameter is read as an `info.json` manifest; the fragment universe is the
-        UNION of part names across all of them (reuse.md "fragment universe"), and
-        each fragment's inputs are narrowed to that part's data-file URL(s) (absent →
-        null). An input with no parts (a line-less / single-flightline dataset) yields
-        an empty universe → None → the degenerate whole run that writes a root, with
-        no special branch. See docs/plans/parallelization/03-...
+        fans out; `either` reads a per-run `per_part` parameter (default WHOLE), but a
+        GRIDDED input (grid-split cell parts carrying `gridding.bbox`) always fans out
+        per cell regardless; anything else (whole-only / absent) never fans out — see
+        `_should_fan_out`. When fanning out, each dataset-valued parameter is read as an
+        `info.json` manifest; the fragment universe is the UNION of part names across
+        all of them (reuse.md "fragment universe"), and each fragment's inputs are
+        narrowed to that part's data-file URL(s) (absent → null). An input with no parts
+        (a line-less / single-flightline dataset) yields an empty universe → None → the
+        degenerate whole run that writes a root, with no special branch. See
+        docs/plans/parallelization/03-... and cleanup plan §2.1.
         """
         import fsspec
         import json as _json
@@ -1834,13 +1872,11 @@ class ProcessVersion(Base):
         cap = (((environment.process_types or {}).get(self.type) or {})
                .get("schema", {}) or {}).get("x-fragmentable")
         params = self.parameters  # storage URLs
-        if cap in ("per_part", "parts-only"):
-            per_part = True
-        elif cap == "either":
-            per_part = bool(isinstance(params, dict) and params.get("per_part"))
-        else:
-            per_part = False
-        if not per_part:
+        # whole-only / absent capability never fans out — bail before any storage read.
+        # `either` still needs its input manifests read (to spot a gridded input that
+        # forces per-cell fan-out even when the per_part param defaults to whole), so
+        # only short-circuit the capabilities that can never fan out.
+        if cap not in ("per_part", "parts-only", "either"):
             return None
 
         info_urls = _collect_info_json_urls(params)
@@ -1858,6 +1894,10 @@ class ProcessVersion(Base):
         for url in info_urls:
             with fs.open(url.split('://', 1)[1], 'r') as f:
                 manifests[url] = _json.load(f)
+
+        # Capability + per-run param + input shape decide fan-out (gridded ⟹ per cell).
+        if not _should_fan_out(cap, params, manifests):
+            return None
 
         part_names = set()
         for manifest in manifests.values():
