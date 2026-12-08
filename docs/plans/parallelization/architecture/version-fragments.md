@@ -256,32 +256,36 @@ the on-disk result.
 
 The version's canonical `info.json` is assembled, **per output name**, by a
 **generic, process-agnostic merge** of that output's slices across the fragments'
-markers: **take the first marker's slice as the metadata base** (its `id`,
-`mime_type`, `dataset_name` — written by the process) and **union the `parts` (and
-`files`) maps from all markers**. Part keys are distinct by construction (one
-fragment per part), so the union never collides — a duplicate key across markers
-would signal a bug. The merger knows nothing about datasets, parts, or process
-types; it copies opaque JSON. The result is exactly today's
-`{ id, mime_type, dataset_name, files, parts }`. A rootless dataset is just the
-case where no root fragment contributed, so the top-level `files` key is absent.
+markers: **take the first marker's slice as the metadata base** (its `mime_type`,
+`dataset_name` — written by the process) and **union the `parts` (and `files`) maps
+from all markers**. Part keys are distinct by construction (one fragment per part),
+so the union never collides — a duplicate key across markers would signal a bug. The
+merger knows nothing about datasets, parts, or process types; it copies opaque JSON.
+The result is exactly today's `{ id, mime_type, dataset_name, files, parts }`. A
+rootless dataset is just the case where no root fragment contributed, so the
+top-level `files` key is absent.
 
 Resolved details (flag in review if any is wrong):
 
-- **Dataset identity comes from the fragments, not the backend.** The dataset-level
-  scalars (`id`, `mime_type`, `dataset_name`) are written by the process into each
-  fragment's marker slice; the merge takes them from the first marker. **The backend
-  assigns and knows nothing process-specific** — no coordinator-supplied merge base,
-  no on-disk skeleton file. (Reuse does not depend on the dataset `id`: downstream
-  keys on the per-part file URLs via fan-out narrowing, which are content-addressed
-  and stable even if the `id` is freshly minted per run.) **One DB-uniqueness caveat**
-  the backend resolves within this rule, not around it: a `Dataset` row's primary key
-  is unique and its version FK is 1:1, but a linked fragment shares its originating
-  version's marker — so a re-run that reuses the *first* part would read a prior
-  version's `id` and collide. When (and only when) the first marker's `id` is already
-  owned by a *different* version's row, the backend substitutes a deterministic,
-  version-specific id (`uuid5(process_id, version, output_name)`) for the row + manifest
-  dir. This changes only the surrogate addressing of an identical-content output; the
-  part URLs (which are what reuse keys on) are still the linked store URLs verbatim.
+- **Dataset metadata comes from the fragments; the id is a fresh per-version
+  `uuid4`.** The process-produced scalars `mime_type` and `dataset_name` are taken
+  from the first marker — the backend assigns nothing process-specific (no
+  coordinator-supplied merge base, no on-disk skeleton file). The dataset **`id`**,
+  however, is **not** taken from the marker: it is a fresh `uuid4` minted at assembly,
+  because the id is only the `Dataset` row's primary key and its `/datasets/{id}/`
+  path segment — **never a reuse key** (reuse keys on the per-part file URLs via
+  fan-out narrowing, which are content-addressed and stable regardless of the id). A
+  dataset is **not** a content-addressed shared object the way a fragment is; it is a
+  **per-version manifest** (a thin index linking the shared fragment-store URLs), so it
+  has a per-version identity. The real uniqueness key of an output within a version is
+  `(process_version_id, dataset_name)` — `ProcessVersion.build_outputs` keys the
+  version's outputs map on `dataset_name`, so it is unique per version by construction.
+  Assembly (re-triggered on every batch terminalization and on recovery) is idempotent
+  on that key: an output already recorded for this version by this name is left as-is
+  (its fragment markers are write-once, so it already reflects the final content);
+  otherwise it is created with a fresh id. (An earlier draft took the id from the first
+  marker and needed a per-version `uuid5` fallback to dodge the resulting PK collision
+  on linked re-runs; minting a fresh id outright is simpler and removes the collision.)
 - **Marker location.** Each fragment's marker is an `info.json` at its key-derived
   store path `fragments/{hash}/info.json`, listing the URLs of the data files it
   wrote under `fragments/{hash}/{batch_id}/` (see

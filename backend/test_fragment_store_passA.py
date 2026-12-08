@@ -197,8 +197,8 @@ def test_cas_concurrent_attach_one_launch():
 def test_rollup_with_linked_fragment_and_identity_from_marker():
     """A version with a LINKED (prior-run DONE) fragment + a LAUNCHED fragment: after the batch
     terminalizes, the store entry rolls up, the version derives DONE, and the assembled dataset
-    takes id/mime_type/dataset_name from the FIRST fragment marker and LINKS each part's URL
-    verbatim (link-not-copy)."""
+    takes mime_type/dataset_name from the FIRST fragment marker (id is a fresh per-version uuid)
+    and LINKS each part's URL verbatim (link-not-copy)."""
     async def _run():
         with tempfile.TemporaryDirectory() as d:
             Session = await _make_db()
@@ -275,7 +275,10 @@ def test_rollup_with_linked_fragment_and_identity_from_marker():
                     Dataset.process_version_id == pv_id))).scalars().all()
                 assert len(ds) == 1
                 d0 = ds[0]
-                assert d0.id == "DSID", "identity id comes from the first fragment marker"
+                # The id is a fresh per-version uuid (NOT the marker's "DSID") — it is only a
+                # per-version PK/path, never a reuse key; metadata still comes from the marker.
+                assert d0.id != "DSID"
+                assert uuid.UUID(d0.id)
                 assert d0.dataset_name == "processed"
                 assert d0.mime_type == "application/x-aarhusxyz-model-msgpack"
                 parts = d0.parts["parts"]

@@ -169,23 +169,6 @@ def _content_key(process_type: str, env_pin: str, narrowed_params) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-# Namespace for the deterministic (uuid5) per-version FALLBACK dataset id. Dataset identity now
-# comes from the fragments (the first marker's id; see _assemble_version_from_store / cleanup §1),
-# NOT from the backend. This fallback resolves the one DB-uniqueness case the marker can't: a linked
-# re-run reuses a prior version's shared marker, so taking that marker's id verbatim would collide
-# with the prior version's Dataset row (unique PK, 1:1 version FK). The fallback is deterministic
-# from (process_id, version, output name) so a re-triggered assembly is idempotent, and
-# version-specific so it never collides. Reuse does not depend on the dataset id (downstream keys on
-# the per-part store URLs). A real generated namespace UUID (CLAUDE.md rule 10), used like
-# uuid.NAMESPACE_DNS.
-_STORE_DATASET_NS = uuid.UUID("6e6a7850-40a5-4777-818b-0f33c0de5567")
-
-
-def _backend_dataset_id(process_id: str, version, output_name: str) -> str:
-    """The deterministic, version-specific FALLBACK output-dataset id (linked-reuse PK collision)."""
-    return str(uuid.uuid5(_STORE_DATASET_NS, f"{process_id}/{version}/{output_name}"))
-
-
 class ProcessState(str, enum.Enum):
     QUEUED = "queued"
     STARTING = "starting"
@@ -2113,20 +2096,22 @@ class ProcessVersion(Base):
         slice is a one-part manifest ``{id, mime_type, dataset_name, parts|files}`` listing the
         actual store URLs the pod wrote (NO second ``.index.json`` fetch, NO extension-swap).
 
-        Dataset identity comes from the FRAGMENTS, not the backend (cleanup §1 / version-fragments.md
-        "Output layout and assembly"): grouping markers by output NAME, the FIRST marker (fragments
-        read in a stable part_path order) supplies ``id``/``mime_type``/``dataset_name``; the
-        ``parts`` (and ``files``) maps are unioned across all fragments. Part file URLs point at
+        Dataset metadata (``mime_type``/``dataset_name``) comes from the FRAGMENTS, not the backend
+        (cleanup §1 / version-fragments.md "Output layout and assembly"): grouping markers by output
+        NAME, the FIRST marker (fragments read in a stable part_path order) supplies those scalars;
+        the ``parts`` (and ``files``) maps are unioned across all fragments. Part file URLs point at
         wherever the bytes were first written — the store dir of this version's launched fragments,
         or a prior version's store dir for linked ones (link, not copy).
 
-        DB-uniqueness note: the Dataset row's primary key must be unique, but linked fragments share
-        their prior version's marker — so a re-run reusing the FIRST part would read a prior
-        version's id and collide. Resolved WITHIN the rule: the marker's id is used as-is unless it
-        is already owned by a DIFFERENT version's Dataset row, in which case a deterministic
-        per-version id is substituted (reuse does not depend on the dataset id — downstream keys on
-        the per-part file URLs, which are the store URLs regardless). Idempotent: both branches are
-        deterministic given the write-once markers + skip-if-exists.
+        The dataset ``id``, by contrast, is a fresh per-version ``uuid4`` — NOT taken from the
+        marker. The id is only the Dataset row's PK and its ``/datasets/{id}/`` path segment; it is
+        never a reuse key (downstream keys on the per-part store URLs, which link verbatim), so it
+        just needs to be unique. The real per-version identity of an output is
+        ``(process_version_id, dataset_name)`` — ``build_outputs`` keys the version's outputs map on
+        ``dataset_name``, so it is unique per version by construction. Re-assembly (this method is
+        re-triggered on every batch terminalization and on recovery) is idempotent on that key:
+        if this version already recorded an output by this name, leave it (its fragment markers are
+        write-once, so it already reflects the final content); otherwise create it with a fresh id.
         """
         import json as _json
         from backend.models import Dataset
@@ -2155,8 +2140,8 @@ class ProcessVersion(Base):
                 continue
             for name, sl in (marker.get("outputs") or {}).items():
                 agg = outputs.setdefault(name, {
-                    # Identity from the FIRST marker for this output (process-produced, not backend).
-                    "id": sl.get("id"),
+                    # Metadata from the FIRST marker for this output (process-produced). The id is
+                    # NOT read from the marker — it is a fresh per-version uuid minted below.
                     "mime_type": sl.get("mime_type"),
                     "dataset_name": sl.get("dataset_name") or name,
                     "files": {},
@@ -2169,18 +2154,20 @@ class ProcessVersion(Base):
                 agg["parts"].update(sl.get("parts") or {})
 
         for name, agg in outputs.items():
-            # Identity from the first marker; fall back to a deterministic per-version id only when
-            # that id is already owned by another version's row (linked-reuse PK collision).
-            dataset_id = agg["id"] or _backend_dataset_id(process.id, self.version, name)
-            clash = (await db.execute(select(Dataset).where(
-                Dataset.id == dataset_id,
-                Dataset.process_version_id != self.id))).scalar_one_or_none()
-            if clash is not None:
-                dataset_id = _backend_dataset_id(process.id, self.version, name)
+            dataset_name = agg["dataset_name"]
+            # Idempotency on the real per-version key: this version already has an output by this
+            # name ⟹ leave it (write-once markers ⟹ already final). The dataset id is NOT part of
+            # this check — it is a per-version PK/path only, never a reuse key.
+            existing = (await db.execute(select(Dataset).where(
+                Dataset.process_version_id == self.id,
+                Dataset.dataset_name == dataset_name))).scalar_one_or_none()
+            if existing is not None:
+                continue
+            dataset_id = str(uuid.uuid4())
             info = {
                 "id": dataset_id,
                 "mime_type": agg["mime_type"],
-                "dataset_name": agg["dataset_name"],
+                "dataset_name": dataset_name,
                 "files": agg["files"],
                 "parts": agg["parts"],
             }
@@ -2188,21 +2175,17 @@ class ProcessVersion(Base):
                          f"/datasets/{dataset_id}/info.json").split('://', 1)[1]
             with fs.open(info_path, 'w') as fh:
                 _json.dump(info, fh, indent=2)
-            existing = (await db.execute(
-                select(Dataset).where(Dataset.id == dataset_id))).scalar_one_or_none()
-            if existing:
-                continue
             db.add(Dataset(
                 id=dataset_id,
                 mime_type=agg["mime_type"],
                 process_id=process.id,
                 process_name=process.name,
                 process_version_id=self.id,
-                dataset_name=agg["dataset_name"],
+                dataset_name=dataset_name,
                 project_id=process.project_id,
                 parts={"files": agg["files"], "parts": agg["parts"]},
             ))
-            logger.info(f"Assembled store-sourced dataset {dataset_id} ('{agg['dataset_name']}') "
+            logger.info(f"Assembled store-sourced dataset {dataset_id} ('{dataset_name}') "
                         f"from {len(agg['parts'])} part(s) for v{self.version}")
         await db.commit()
 
