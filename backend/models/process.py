@@ -1433,13 +1433,33 @@ class ProcessVersion(Base):
         elif status == "succeeded":
             await process_version.add_log_entry(db, f"Process completed in {runtime_seconds:.1f}s")
 
-            # Create output datasets (skip if already exist - recovery case)
+            # Create output datasets. The ONLY benign failure is the already-exists race: a
+            # concurrent recovery attempt inserted these rows first (a unique/PK IntegrityError
+            # at commit). That is the legitimate idempotency case — roll back the losing insert
+            # and proceed to DONE. ANY OTHER error (a storage/credential failure such as a stale
+            # 403, an unreadable manifest, …) is a genuine output-creation failure: mark the
+            # version FAILED rather than leave a silent DONE-with-no-outputs. A blanket swallow
+            # here once hid a stale-MinIO 403 for a long time (cleanup plan §6.2; CLAUDE.md
+            # rule 8 — never swallow a real error).
             if not process_version.datasets:
                 try:
                     await process_version._create_outputs(db, process, process_version)
+                except IntegrityError:
+                    await db.rollback()
+                    logger.info("Output datasets already exist (concurrent recovery); continuing to DONE")
                 except Exception as e:
-                    logger.warning(f"Could not create outputs (may already exist): {e}")
-                    # Continue anyway - datasets may have been created in a previous attempt
+                    await db.rollback()
+                    import traceback
+                    await process_version.add_log_entry(db, f"Output creation failed: {e}")
+                    await process_version.add_log_entry(db, "=== Traceback ===")
+                    for line in traceback.format_exc().split('\n'):
+                        if line.strip():
+                            await process_version.add_log_entry(db, line)
+                    await process_version.add_log_entry(db, "=== End of traceback ===")
+                    await process_version.record_state(db, ProcessState.FAILED, process.project_id)
+                    logger.error(f"❌ Output creation failed: {process_version.process_id} "
+                                 f"v{process_version.version}: {e}", exc_info=True)
+                    return
 
             # Re-query with datasets loaded
             stmt = select(ProcessVersion).options(
@@ -2225,117 +2245,102 @@ class ProcessVersion(Base):
         # Format: s3://bucket/processes/{id}/{version}/datasets/
         bucket_and_path = datasets_prefix.split('://', 1)[1]
 
+        # List all directories under datasets/
+        # This will give us paths like: bucket/processes/{id}/{version}/datasets/{dataset_id}/
+        # A missing prefix just means the process produced no datasets, which is fine — any
+        # OTHER error from the scan (a storage/credential failure such as a stale 403) is NOT
+        # swallowed: it propagates so the version fails instead of a silent DONE-with-no-outputs
+        # (cleanup plan §6.2; CLAUDE.md rule 8). The caller (_handle_job_completion) distinguishes
+        # the already-exists idempotency case (IntegrityError) from a genuine failure.
         try:
-            # List all directories under datasets/
-            # This will give us paths like: bucket/processes/{id}/{version}/datasets/{dataset_id}/
-            # A missing prefix just means the process produced no datasets, which is fine.
+            items = fs.ls(bucket_and_path, detail=True)
+        except FileNotFoundError:
+            items = []
+
+        # Filter for directories (dataset IDs)
+        dataset_dirs = [item for item in items if item.get('type') == 'directory']
+
+        logger.info(f"Found {len(dataset_dirs)} dataset directories")
+
+        for dir_info in dataset_dirs:
+            # Extract dataset_id from path
+            # Path format: bucket/processes/{proc_id}/{version}/datasets/{dataset_id}
+            dataset_id = dir_info['name'].split('/')[-1]
+
+            # Read info.json from this dataset directory
+            info_json_path = f"{dir_info['name']}/info.json"
+
+            # A single dataset dir whose info.json is genuinely missing or corrupt is tolerated
+            # (logged + skipped) so one bad dir doesn't lose the rest — these are NARROW,
+            # specific conditions, not a blanket catch. Everything else (storage/credential
+            # errors, an unexpected manifest shape, …) propagates and fails the version.
             try:
-                items = fs.ls(bucket_and_path, detail=True)
+                logger.info(f"Reading info.json for dataset {dataset_id}")
+                with fs.open(info_json_path, 'r') as f:
+                    info = json.load(f)
+
+                # Extract fields from info.json
+                dataset_name = info.get('dataset_name')
+                mime_type = info.get('mime_type')
+
+                # Get the parts structure - could be old or new format
+                # New format has: files={...}, parts={...}
+                # Old format has: ""={...}, part_name={...}
+                # We need to store both in the parts column for new format
+                parts = info.get('parts', {})
+                files = info.get('files')
+
+                # If new format, combine files and parts into one structure
+                if files is not None:
+                    parts_data = {"files": files, "parts": parts}
+                else:
+                    parts_data = parts
+
+                logger.info(f"Processing dataset {dataset_id} as '{dataset_name}'")
+
+                # Check if dataset already exists (recovery case) — the real idempotency check:
+                # a previous attempt already recorded this row, so skip it (don't re-create).
+                stmt = select(Dataset).where(Dataset.id == dataset_id)
+                result = await db.execute(stmt)
+                existing_dataset = result.scalar_one_or_none()
+
+                if existing_dataset:
+                    logger.info(f"Dataset {dataset_id} already exists, skipping")
+                    continue
+
+                # Create Dataset record
+                dataset = Dataset(
+                    id=dataset_id,
+                    mime_type=mime_type,
+                    process_id=process.id,
+                    process_name=process.name,
+                    process_version_id=process_version.id,
+                    dataset_name=dataset_name,
+                    project_id=process.project_id,
+                    parts=parts_data
+                )
+
+                db.add(dataset)
+
+                logger.info(f"Created dataset record: {dataset_id} -> {dataset_name}")
+
             except FileNotFoundError:
-                items = []
+                error_msg = f"info.json not found for dataset directory: {dataset_id}"
+                logger.warning(error_msg)
+                await process_version.add_log_entry(db, error_msg)
+            except json.JSONDecodeError as e:
+                import traceback
+                error_msg = f"Failed to parse info.json for dataset {dataset_id}: {str(e)}"
+                logger.error(error_msg)
+                await process_version.add_log_entry(db, error_msg)
+                await process_version.add_log_entry(db, "=== Traceback ===")
+                for line in traceback.format_exc().split('\n'):
+                    if line.strip():
+                        await process_version.add_log_entry(db, line)
+                await process_version.add_log_entry(db, "=== End of traceback ===")
 
-            # Filter for directories (dataset IDs)
-            dataset_dirs = [item for item in items if item.get('type') == 'directory']
-
-            logger.info(f"Found {len(dataset_dirs)} dataset directories")
-
-            for dir_info in dataset_dirs:
-                # Extract dataset_id from path
-                # Path format: bucket/processes/{proc_id}/{version}/datasets/{dataset_id}
-                dataset_id = dir_info['name'].split('/')[-1]
-
-                # Read info.json from this dataset directory
-                info_json_path = f"{dir_info['name']}/info.json"
-
-                try:
-                    logger.info(f"Reading info.json for dataset {dataset_id}")
-                    with fs.open(info_json_path, 'r') as f:
-                        info = json.load(f)
-
-                    # Extract fields from info.json
-                    dataset_name = info.get('dataset_name')
-                    mime_type = info.get('mime_type')
-
-                    # Get the parts structure - could be old or new format
-                    # New format has: files={...}, parts={...}
-                    # Old format has: ""={...}, part_name={...}
-                    # We need to store both in the parts column for new format
-                    parts = info.get('parts', {})
-                    files = info.get('files')
-
-                    # If new format, combine files and parts into one structure
-                    if files is not None:
-                        parts_data = {"files": files, "parts": parts}
-                    else:
-                        parts_data = parts
-
-                    logger.info(f"Processing dataset {dataset_id} as '{dataset_name}'")
-
-                    # Check if dataset already exists (recovery case)
-                    stmt = select(Dataset).where(Dataset.id == dataset_id)
-                    result = await db.execute(stmt)
-                    existing_dataset = result.scalar_one_or_none()
-
-                    if existing_dataset:
-                        logger.info(f"Dataset {dataset_id} already exists, skipping")
-                        continue
-
-                    # Create Dataset record
-                    dataset = Dataset(
-                        id=dataset_id,
-                        mime_type=mime_type,
-                        process_id=process.id,
-                        process_name=process.name,
-                        process_version_id=process_version.id,
-                        dataset_name=dataset_name,
-                        project_id=process.project_id,
-                        parts=parts_data
-                    )
-
-                    db.add(dataset)
-
-                    logger.info(f"Created dataset record: {dataset_id} -> {dataset_name}")
-
-                except FileNotFoundError:
-                    error_msg = f"info.json not found for dataset directory: {dataset_id}"
-                    logger.warning(error_msg)
-                    await process_version.add_log_entry(db, error_msg)
-                except json.JSONDecodeError as e:
-                    import traceback
-                    error_msg = f"Failed to parse info.json for dataset {dataset_id}: {str(e)}"
-                    logger.error(error_msg)
-                    await process_version.add_log_entry(db, error_msg)
-                    await process_version.add_log_entry(db, "=== Traceback ===")
-                    for line in traceback.format_exc().split('\n'):
-                        if line.strip():
-                            await process_version.add_log_entry(db, line)
-                    await process_version.add_log_entry(db, "=== End of traceback ===")
-                except Exception as e:
-                    import traceback
-                    error_msg = f"Error processing dataset {dataset_id}: {str(e)}"
-                    logger.error(error_msg, exc_info=True)
-                    await process_version.add_log_entry(db, error_msg)
-                    await process_version.add_log_entry(db, "=== Traceback ===")
-                    for line in traceback.format_exc().split('\n'):
-                        if line.strip():
-                            await process_version.add_log_entry(db, line)
-                    await process_version.add_log_entry(db, "=== End of traceback ===")
-
-            await db.commit()
-            logger.info(f"Successfully created dataset records")
-
-        except Exception as e:
-            import traceback
-            error_msg = f"Error scanning storage for datasets: {str(e)}"
-            logger.error(error_msg, exc_info=True)
-            await process_version.add_log_entry(db, error_msg)
-            await process_version.add_log_entry(db, "=== Traceback ===")
-            for line in traceback.format_exc().split('\n'):
-                if line.strip():
-                    await process_version.add_log_entry(db, line)
-            await process_version.add_log_entry(db, "=== End of traceback ===")
-            # If scanning fails, continue without failing the whole process
-            pass
+        await db.commit()
+        logger.info(f"Successfully created dataset records")
 
         # Check for environment.json (created by create_environment process)
         try:

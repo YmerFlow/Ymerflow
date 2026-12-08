@@ -212,8 +212,8 @@ def create_job_manifest(docker_image, batch_id, batch_index, process_id, version
     # Per-Job image-pull Secret (Design decision 4, docs/plans/registry-backend-hooks.md): minted
     # fresh here from run_task()'s pull_credentials() call rather than referencing a long-lived
     # synced Secret, so a Job's pull credential is only ever as old as the Job itself. Name is
-    # deterministic from job_name (job_name is already `process-{process_id}-v{version}`, well
-    # within K8s's 253-char Secret name limit even with this suffix). The "auths" server key must
+    # deterministic from job_name (job_name is the batch's UUID, well within K8s's 253-char
+    # Secret name limit even with this suffix). The "auths" server key must
     # match the host:port actually embedded in docker_image (see docstring above) — taking the
     # segment before its first "/" works for any registry (docker-v2's "host:port", GAR's
     # "location-docker.pkg.dev", ACR's "*.azurecr.io", ECR's "*.dkr.ecr.*.amazonaws.com", …) since

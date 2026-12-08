@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import XYZ from './libaarhusxyz';
 import {
-  acceptsEdits, appendDiff, buildDiffColumns, diffFromColumns, editedParameters, editedVersionRequest,
-  inUseDiffReducer, resolveEditTarget, saveIntermediateStep,
+  acceptsEdits, appendDiff, buildDiffColumns, buildPerLineEditDataset, diffFromColumns, editedParameters,
+  editedVersionRequest, inUseDiffReducer, resolveEditTarget, saveIntermediateStep, XYZ_DIFF_MEDIA_TYPE,
 } from './inUseDiffs';
 
 describe('buildDiffColumns', () => {
@@ -328,5 +328,52 @@ describe('appendDiff', () => {
     const previous = ['a'];
     appendDiff(previous, 'b');
     expect(previous).toEqual(['a']);
+  });
+});
+
+describe('buildPerLineEditDataset — line-less survey fallback (cleanup plan §5.2)', () => {
+  // A fake XYZ: the edit part's bytes are irrelevant here (uploadFile is mocked), so dump()
+  // just returns an opaque buffer. DI (uploadFile/createDataset) keeps this out of api.js.
+  const fakeXYZ = { fromData: () => ({ dump: () => new Uint8Array([1, 2, 3]) }) };
+  const editedVer = { outputs: { out: 'http://host/datasets/ds-src/root/info.json' } };
+  // One edit touching global soundings 5 and 7 in channel Ch01 / gate 0.
+  const datasetDiff = { Ch01: new Map([[0, new Map([[5, 1], [7, 0]])]]) };
+
+  function deps(getParts) {
+    const uploadFile = vi.fn(async () => ({ url: 'http://host/files/u1/inuse_diff_out_root.msgpack' }));
+    let body = null;
+    const createDataset = vi.fn(async (b) => { body = b; return { info_url: 'http://host/datasets/ds-new/info.json' }; });
+    const loadDataset = vi.fn(async () => ({ getParts: () => getParts, fetchData: async () => ({}) }));
+    return { uploadFile, createDataset, loadDataset, getBody: () => body };
+  }
+
+  it('builds a single whole-survey "root" part (not null) when the input has no flightline parts', async () => {
+    // Before §5.2 this returned null (no line parts → no edit dataset). Now it falls back to one
+    // "root" part covering the whole survey, so the edit dataset has one part and fan-out yields
+    // one fragment — the same uniform dataset-diff path as a multi-line survey.
+    const { uploadFile, createDataset, loadDataset, getBody } = deps([]);  // line-less: no parts
+    const url = await buildPerLineEditDataset({
+      editedVer, datasetName: 'out', datasetDiff, prevInfoUrl: null,
+      projectId: 'p1', loadDataset, XYZ: fakeXYZ, uploadFile, createDataset });
+
+    expect(url).toBe('http://host/datasets/ds-new/info.json');
+    expect(uploadFile).toHaveBeenCalledTimes(1);     // one whole-survey part uploaded
+    const body = getBody();
+    expect(body.mime_type).toBe(XYZ_DIFF_MEDIA_TYPE);
+    expect(body.parts.files).toEqual({});            // rootless edit dataset
+    // Exactly one part, keyed by the root sentinel, pointing at the uploaded diff.
+    expect(Object.keys(body.parts.parts)).toEqual(['root']);
+    expect(body.parts.parts.root).toEqual({
+      files: { [XYZ_DIFF_MEDIA_TYPE]: 'http://host/files/u1/inuse_diff_out_root.msgpack' },
+    });
+  });
+
+  it('still returns null when the edit is empty (emptied → remove the step diff), line-less or not', async () => {
+    const { uploadFile, createDataset, loadDataset } = deps([]);
+    const url = await buildPerLineEditDataset({
+      editedVer, datasetName: 'out', datasetDiff: {}, prevInfoUrl: null,
+      projectId: 'p1', loadDataset, XYZ: fakeXYZ, uploadFile, createDataset });
+    expect(url).toBeNull();
+    expect(createDataset).not.toHaveBeenCalled();
   });
 });

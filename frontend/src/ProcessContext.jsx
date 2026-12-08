@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useProcesses, useEnvironments, useProcessOutputDatasets, useProjects, useCreateProcess, useWorkspace, fetchEnvironmentProcessTypes, markProcessesFullReload } from "./datamodel/useQueries";
 import { loadDataset, DatasetCollectionAdapter } from './datamodel/dataset';
 import XYZ from './datamodel/libaarhusxyz';
-import { acceptsEdits, buildDiffColumns, datasetDiffEqual, diffFromColumns, editedVersionRequest, globalToPartIndex, inUseDiffReducer, mergePerLineDiffs, partitionDiffByLine, resolveEditTarget, saveIntermediateStep, savePointDiffForm, XYZ_DIFF_MEDIA_TYPE } from './datamodel/inUseDiffs';
+import { acceptsEdits, buildDiffColumns, buildPerLineEditDataset, diffFromColumns, editedVersionRequest, inUseDiffReducer, loadPerLineEdit, resolveEditTarget, saveIntermediateStep, savePointDiffForm } from './datamodel/inUseDiffs';
 import { useWebSocket } from './hooks/useWebSocket';
 import { WS_API, createDataset, uploadFile } from './datamodel/api';
 import { recordNavView } from './datamodel/navTracking';
@@ -92,143 +92,6 @@ export function buildUrlPath(workspace, workspaceVersion, project, process, vers
   }
 
   return path;
-}
-
-// ── Manual edits as a parts dataset (subplan 09) ─────────────────────────────
-// These helpers reshape the in-memory edit (keyed by GLOBAL sounding index) into a
-// rootless parts dataset — one diff part per edited flightline, each with `apply_idx`
-// positional within its part — so editing one line re-keys only that line's fragment
-// downstream. They are frontend-only: the partition uses the edited dataset's own part
-// structure (decision 2), and reuse/replace/revert + chaining are chosen here (decision 3).
-
-// The dataset id embedded in a `.../datasets/{id}/...` file/manifest URL, or null.
-function _datasetIdFromUrl(url) {
-  const m = url && url.match(/\/datasets\/([^/]+)\//);
-  return m ? m[1] : null;
-}
-
-// Each part's apply_idx (the global sounding indices of its soundings, in part order) for
-// the parts needed to cover `editedGlobals`, scanning the edited (save-point output)
-// dataset's parts and stopping once every edited global is located (edits are usually in a
-// few lines, already cached from viewing). Returns { [slug]: apply_idx }.
-async function _partApplyIdxForEdits(datasetObj, editedGlobals) {
-  const remaining = new Set(editedGlobals);
-  const partApplyIdx = {};
-  for (const slug of datasetObj.getParts()) {
-    if (remaining.size === 0) break;
-    const xyz = await datasetObj.fetchData(slug);
-    const applyIdx = xyz?.flightlines?.apply_idx;
-    if (!applyIdx) continue;
-    let covers = false;
-    for (let i = 0; i < applyIdx.length; i++) {
-      if (remaining.delete(Number(applyIdx[i]))) covers = true;
-    }
-    if (covers) partApplyIdx[slug] = applyIdx;
-  }
-  return partApplyIdx;
-}
-
-// The previous edit dataset's parts, for chaining: { [slug]: { url, diff } } where `url` is
-// that line's prior diff part URL and `diff` its LOCAL-keyed content (for an unchanged check
-// so the prior URL can be carried forward — link). Empty when there is no previous edit.
-async function _loadPrevEditParts(prevInfoUrl, XYZ) {
-  if (!prevInfoUrl) return {};
-  const res = await fetch(prevInfoUrl);
-  if (!res.ok) return {};
-  const info = await res.json();
-  const parts = info?.parts || {};
-  const out = {};
-  for (const [slug, meta] of Object.entries(parts)) {
-    const url = meta?.files?.[XYZ_DIFF_MEDIA_TYPE];
-    if (!url) continue;
-    let diff = {};
-    try { diff = diffFromColumns(await XYZ.fromURL(url)); } catch { diff = {}; }
-    out[slug] = { url, diff };
-  }
-  return out;
-}
-
-// Build and register the per-line edit dataset for one save-point output, returning its
-// info.json URL to set as the step's `diff` — or null when the edit is empty (revert to a
-// pure save point). Reuses unchanged lines' prior part URLs (link), uploads changed/new
-// lines, omits reverted ones; chains off the previous edit dataset.
-async function buildPerLineEditDataset({ editedVer, datasetName, datasetDiff, prevInfoUrl, projectId, loadDataset, XYZ }) {
-  const outUrl = editedVer.outputs?.[datasetName];
-  const datasetId = _datasetIdFromUrl(outUrl);
-  if (!datasetId) throw new Error(`could not resolve the dataset id of "${datasetName}"`);
-  const datasetObj = await loadDataset(datasetId, projectId);
-
-  const editedGlobals = new Set();
-  for (const channelMap of Object.values(datasetDiff))
-    for (const soundingMap of channelMap.values())
-      for (const g of soundingMap.keys()) editedGlobals.add(Number(g));
-  if (editedGlobals.size === 0) return null;  // emptied → remove the step's edit
-
-  const partApplyIdx = await _partApplyIdxForEdits(datasetObj, editedGlobals);
-  const { bySlug, dropped } = partitionDiffByLine(datasetDiff, globalToPartIndex(partApplyIdx));
-  if (dropped.length) console.warn(`inUse save: ${dropped.length} edited sounding(s) matched no flightline part; skipped`);
-  if (Object.keys(bySlug).length === 0) return null;
-
-  const prev = await _loadPrevEditParts(prevInfoUrl, XYZ);
-
-  const partsOut = {};
-  for (const [slug, lineDiff] of Object.entries(bySlug)) {
-    const prior = prev[slug];
-    if (prior && datasetDiffEqual(lineDiff, prior.diff)) {
-      // Unchanged line → link: carry the prior URL verbatim (same bytes ⇒ same URL ⇒ the
-      // line's fragment links to the prior result instead of recomputing).
-      partsOut[slug] = { files: { [XYZ_DIFF_MEDIA_TYPE]: prior.url } };
-      continue;
-    }
-    // New or changed line → build its diff against its part (apply_idx positional within the
-    // part, decision 1) and upload it as a fresh, write-once URL.
-    const { applyIdx, layerData } = buildDiffColumns(lineDiff);
-    const diffXyz = XYZ.fromData({
-      flightlines: { apply_idx: Float32Array.from(applyIdx) },
-      layer_data: layerData,
-      model_info: { diff_dummy: NaN },
-    });
-    const file = new File([diffXyz.dump()], `inuse_diff_${datasetName}_${slug}.msgpack`,
-      { type: XYZ_DIFF_MEDIA_TYPE });
-    const up = await uploadFile(file, null, projectId);
-    partsOut[slug] = { files: { [XYZ_DIFF_MEDIA_TYPE]: up.url } };
-  }
-
-  const created = await createDataset({
-    dataset_name: `inuse_edit_${datasetName}`,
-    mime_type: XYZ_DIFF_MEDIA_TYPE,
-    parts: { files: {}, parts: partsOut },
-  }, projectId);
-  return created.info_url;
-}
-
-// Load a saved per-line edit dataset back into one global-keyed in-memory diff for the
-// editor: each part's LOCAL-keyed diff is remapped to global via the edited dataset's part
-// apply_idx (the inverse of the save partition).
-async function loadPerLineEdit({ infoUrl, editedVer, datasetName, projectId, loadDataset, XYZ }) {
-  const res = await fetch(infoUrl);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${infoUrl}`);
-  const info = await res.json();
-  const parts = info?.parts || {};
-  const slugs = Object.keys(parts);
-  if (slugs.length === 0) return {};
-
-  const datasetId = _datasetIdFromUrl(editedVer.outputs?.[datasetName]);
-  const datasetObj = datasetId ? await loadDataset(datasetId, projectId) : null;
-
-  const perLine = {};
-  const partApplyIdx = {};
-  for (const slug of slugs) {
-    const url = parts[slug]?.files?.[XYZ_DIFF_MEDIA_TYPE];
-    if (!url) continue;
-    perLine[slug] = diffFromColumns(await XYZ.fromURL(url));
-    if (datasetObj) {
-      const partXyz = await datasetObj.fetchData(slug);
-      const ai = partXyz?.flightlines?.apply_idx;
-      if (ai) partApplyIdx[slug] = ai;
-    }
-  }
-  return mergePerLineDiffs(perLine, partApplyIdx);
 }
 
 export function ProcessProvider({ children }) {
@@ -549,7 +412,7 @@ export function ProcessProvider({ children }) {
         try {
           diffUrl = await buildPerLineEditDataset({
             editedVer, datasetName, datasetDiff, prevInfoUrl: point.args.diff || null,
-            projectId: currentProject, loadDataset, XYZ });
+            projectId: currentProject, loadDataset, XYZ, uploadFile, createDataset });
         } catch (e) {
           notSaved(datasetPath, `the edit dataset could not be built (${e.message})`);
           continue;

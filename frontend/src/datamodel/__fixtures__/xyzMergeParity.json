@@ -1,0 +1,102 @@
+{
+  "_comment": "Golden merge computed by Python libaarhusxyz.XYZ(*xyzs) (pd.concat). Both the JS _mergeXYZObjects parity test and the Python parity test assert their merge equals this. null = NaN. Compares DATA columns only; the JS-recomputed Line column and model_info bookkeeping are intentionally out of scope (cleanup plan \u00a75.3).",
+  "inputs": [
+    {
+      "flightlines": {
+        "x": [
+          1.0,
+          2.0
+        ],
+        "y": [
+          10.0,
+          20.0
+        ]
+      },
+      "layer_data": {
+        "dbdt": {
+          "0": [
+            0.1,
+            0.2
+          ],
+          "1": [
+            0.3,
+            0.4
+          ]
+        }
+      },
+      "model_info": {
+        "src": "a",
+        "shared": "keepA"
+      }
+    },
+    {
+      "flightlines": {
+        "x": [
+          3.0
+        ],
+        "y": [
+          30.0
+        ],
+        "z": [
+          99.0
+        ]
+      },
+      "layer_data": {
+        "dbdt": {
+          "0": [
+            0.5
+          ],
+          "1": [
+            0.6
+          ],
+          "2": [
+            0.7
+          ]
+        }
+      },
+      "model_info": {
+        "src": "b",
+        "shared": "keepB",
+        "extra": "fromB"
+      }
+    }
+  ],
+  "expected": {
+    "flightlines": {
+      "x": [
+        1.0,
+        2.0,
+        3.0
+      ],
+      "y": [
+        10.0,
+        20.0,
+        30.0
+      ],
+      "z": [
+        null,
+        null,
+        99.0
+      ]
+    },
+    "layer_data": {
+      "dbdt": {
+        "0": [
+          0.1,
+          0.2,
+          0.5
+        ],
+        "1": [
+          0.3,
+          0.4,
+          0.6
+        ],
+        "2": [
+          null,
+          null,
+          0.7
+        ]
+      }
+    }
+  }
+}
