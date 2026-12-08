@@ -207,6 +207,12 @@ export default function ProcessEditor() {
   // just duplicate what's right above it. Only the top level is stripped —
   // per-field title/description (nested in `properties`) must stay.
   const rawSchema = localType ? types[localType]?.schema : null;
+  // Parallelism only does anything for a process that can fan out into more than one pod. A
+  // `whole` (or capability-absent) process type always runs as a single pod, so the knob is a
+  // no-op there and is hidden. `per_part`/`either` can fan out, so the knob is shown (for
+  // `either` it's shown unconditionally — not tied to the per_part toggle; see
+  // docs/plans/parallelization-cleanup.md §2.1).
+  const canFanOut = ["per_part", "parts-only", "either"].includes(rawSchema?.["x-fragmentable"]);
   const schema = useMemo(() => {
     if (!rawSchema) return null;
     const { title, description, ...rest } = rawSchema;
@@ -498,7 +504,7 @@ export default function ProcessEditor() {
               <div className="mb-2"><strong>CPU:</strong> {cpuCores} cores</div>
               <div className="mb-2"><strong>Memory:</strong> {memoryGb} GB</div>
               <div className="mb-2"><strong>Deadline:</strong> {deadlineMinutes} minutes</div>
-              <div className="mb-2"><strong>Parallelism:</strong> {parallelism} {parallelism === 1 ? "pod" : "pods"}</div>
+              {canFanOut && <div className="mb-2"><strong>Parallelism:</strong> {parallelism} {parallelism === 1 ? "pod" : "pods"}</div>}
             </Card.Body>
             {CostDisplay && (
               <Card.Footer className="text-muted">
@@ -580,6 +586,7 @@ export default function ProcessEditor() {
             <input type="number" className="form-control" min="1" {...(maxDeadlineMinutes != null ? { max: maxDeadlineMinutes } : {})}
               value={deadlineMinutes} onChange={e => setDeadlineMinutes(parseInt(e.target.value) || 60)} />
           </div>
+          {canFanOut && (
           <div className="mb-3">
             <label className="form-label">Parallelism (max pods)</label>
             <input type="number" className="form-control" min="1" step="1"
@@ -591,6 +598,7 @@ export default function ProcessEditor() {
               many pods as its quota allows. Pod CPU/memory is per-pod, independent of this value.
             </div>
           </div>
+          )}
           {CostDisplay && (
             <div className="alert alert-info">
               <CostDisplay
