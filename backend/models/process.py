@@ -133,19 +133,20 @@ def _content_key(process_type: str, env_pin: str, narrowed_params) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-# Namespace for deterministic (uuid5) version-output dataset ids assembled from the store. An
-# output dataset is version-specific (its row's PK + process_version_id FK must be unique per
-# version) but its parts link a mix of this-version and prior-version (linked) fragment URLs. The
-# backend mints the id itself at assembly — deterministically from (process_id, version, output
-# name) so a re-triggered assembly (e.g. when an attached entry finally reaches DONE) is idempotent
-# — rather than trusting the per-fragment markers' own (originating-version-specific) ids, which
-# would otherwise collide across versions when merged. A real generated namespace UUID (CLAUDE.md
-# rule 10), used exactly like uuid.NAMESPACE_DNS.
+# Namespace for the deterministic (uuid5) per-version FALLBACK dataset id. Dataset identity now
+# comes from the fragments (the first marker's id; see _assemble_version_from_store / cleanup §1),
+# NOT from the backend. This fallback resolves the one DB-uniqueness case the marker can't: a linked
+# re-run reuses a prior version's shared marker, so taking that marker's id verbatim would collide
+# with the prior version's Dataset row (unique PK, 1:1 version FK). The fallback is deterministic
+# from (process_id, version, output name) so a re-triggered assembly is idempotent, and
+# version-specific so it never collides. Reuse does not depend on the dataset id (downstream keys on
+# the per-part store URLs). A real generated namespace UUID (CLAUDE.md rule 10), used like
+# uuid.NAMESPACE_DNS.
 _STORE_DATASET_NS = uuid.UUID("6e6a7850-40a5-4777-818b-0f33c0de5567")
 
 
 def _backend_dataset_id(process_id: str, version, output_name: str) -> str:
-    """The deterministic, version-specific output-dataset id the backend assigns at assembly."""
+    """The deterministic, version-specific FALLBACK output-dataset id (linked-reuse PK collision)."""
     return str(uuid.uuid5(_STORE_DATASET_NS, f"{process_id}/{version}/{output_name}"))
 
 
@@ -1988,63 +1989,40 @@ class ProcessVersion(Base):
     @staticmethod
     async def _terminalize_batch(db: AsyncSession, batch: "Batch", fs, storage_base: str,
                                  owning_process: "Process", owning_version: "ProcessVersion"):
-        """Freeze every fragment bound to `batch`'s keys, write the store markers, and roll the
-        store entries up. Returns the set of process_version_ids touched (to assemble/roll up).
+        """Freeze every fragment bound to `batch`'s keys from the store commit markers, and roll
+        the store entries up. Returns the set of process_version_ids touched (to assemble/roll up).
 
-        The POD is prefix-scoped to its own ``processes/{proc}/{version}/`` output path and CANNOT
-        write the bucket-root ``fragments/{hash}/`` store, so the BACKEND (admin fsspec) owns it:
+        The commit marker is written by the WINNING POD itself — a single atomic PutObject at
+        ``fragments/{hash}/info.json`` (the pod's credential is scoped to that store dir; see
+        cleanup §1). The backend writes NO marker and copies nothing; it only READS presence:
 
-        1. Per-attempt DONE/FAILED comes from the POD's version-local commit marker
-           ``processes/{owning_proc}/{owning_version}/fragments/{slug}.json`` (present ⟺ the attempt
-           wrote it last+atomically ⟹ DONE; absent on a terminal batch ⟹ FAILED — a dead pod can't
-           self-report). ``owning_*`` are the batch's OWN version/process; attached fragments from
-           other versions share this one attempt and its outcome, so one presence check per key
-           settles them all.
-        2. For a DONE key the backend COPIES that pod marker to the content-addressed store marker
-           ``fragments/{hash}/info.json`` — a link, not a byte copy: the marker's slice URLs point
-           at the pod's version-local output, read in place. It then advances the DB entry to DONE
-           with its ``output_location``.
+        1. Per-attempt DONE/FAILED is the presence of ``fragments/{hash}/info.json`` (present ⟺ the
+           pod wrote it last+atomically ⟹ DONE; absent on a terminal batch ⟹ FAILED — a dead pod
+           can't self-report). ``owning_*`` are retained for signature compatibility; the store path
+           is key-derived, so attached fragments from other versions sharing this key settle from
+           the same one check.
+        2. For a DONE key the DB entry advances to DONE with its ``output_location``
+           (``fragments/{hash}``); the version manifest later LINKS the marker's URLs in place.
         3. For a FAILED key only RUNNING→FAILED (never un-DONE a key — a later version's success must
            not retroactively un-fail an earlier one).
 
         The owning batch is the single writer per key (the DB unique-constraint CAS guarantees one
         launcher), so there is no write race on ``fragments/{hash}/info.json``.
         """
-        import json as _json
         affected = set()
-        # The keys THIS batch launched (its own fragments carry batch_id == batch.id reliably),
-        # grouped to the pod-marker slug(s) that could attest them (≥1 slug only in the rare case
-        # of two same-version parts narrowing to byte-identical inputs → one shared key).
+        # The keys THIS batch launched (its own fragments carry batch_id == batch.id reliably).
         launched = (await db.execute(
             select(VersionFragment).where(VersionFragment.batch_id == batch.id))).scalars().all()
-        key_slugs = {}
-        for f in launched:
-            if f.content_key:
-                slug = f.part_path.split("/", 1)[1] if "/" in f.part_path else f.part_path
-                key_slugs.setdefault(f.content_key, []).append(slug)
+        keys = {f.content_key for f in launched if f.content_key}
 
-        for key, slugs in key_slugs.items():
-            present_marker_path = None
-            for slug in slugs:
-                pod_marker = (f"{storage_base}/processes/{owning_process.id}"
-                              f"/{owning_version.version}/fragments/{slug}.json")
-                p = pod_marker.split('://', 1)[1]
-                if fs.exists(p):
-                    present_marker_path = p
-                    break
-            present = present_marker_path is not None
+        for key in keys:
+            store_marker = (f"{storage_base}/{ProcessVersion._store_output_location(key)}"
+                            f"/info.json").split('://', 1)[1]
+            present = fs.exists(store_marker)
 
             entry = (await db.execute(select(FragmentStore).where(
                 FragmentStore.content_key == key))).scalar_one_or_none()
             if present:
-                # Promote the pod's version-local marker to the content-addressed store marker
-                # (admin creds; a link — the slice URLs inside still point at the pod's output).
-                with fs.open(present_marker_path, 'r') as fh:
-                    marker = _json.load(fh)
-                store_path = (f"{storage_base}/{ProcessVersion._store_output_location(key)}"
-                              f"/info.json").split('://', 1)[1]
-                with fs.open(store_path, 'w') as fh:
-                    _json.dump(marker, fh, indent=2)
                 if entry is not None and entry.status != ProcessState.DONE:
                     entry.status = ProcessState.DONE
                     entry.output_location = ProcessVersion._store_output_location(key)
@@ -2070,14 +2048,25 @@ class ProcessVersion(Base):
 
         Deferred until every fragment is terminal (a still-running launched or attached fragment
         means another pod is in flight — return and let its completion re-trigger). Then, for each
-        DONE fragment, read ``fragments/{hash}/info.json`` → per-output per-part ``index.json``
-        slices (the SDK wrote them beside the part data; read here with the backend's admin creds —
-        the pod cred is write-scoped). Group slices by output NAME, union their ``parts`` maps, and
-        write one canonical ``processes/{id}/{version}/datasets/{dataset_id}/info.json`` per output
-        with a backend-assigned, version-specific id. Part file URLs point at wherever the bytes
-        were first written — this version's dir for launched fragments, a prior version's for
-        linked ones (link, not copy). Idempotent: deterministic ids + skip-if-exists, so a
-        re-triggered assembly is harmless.
+        DONE fragment, read its commit marker ``fragments/{hash}/info.json`` — written by the pod,
+        the single marker spanning that fragment's outputs: ``{"outputs": {name: slice}}`` where each
+        slice is a one-part manifest ``{id, mime_type, dataset_name, parts|files}`` listing the
+        actual store URLs the pod wrote (NO second ``.index.json`` fetch, NO extension-swap).
+
+        Dataset identity comes from the FRAGMENTS, not the backend (cleanup §1 / version-fragments.md
+        "Output layout and assembly"): grouping markers by output NAME, the FIRST marker (fragments
+        read in a stable part_path order) supplies ``id``/``mime_type``/``dataset_name``; the
+        ``parts`` (and ``files``) maps are unioned across all fragments. Part file URLs point at
+        wherever the bytes were first written — the store dir of this version's launched fragments,
+        or a prior version's store dir for linked ones (link, not copy).
+
+        DB-uniqueness note: the Dataset row's primary key must be unique, but linked fragments share
+        their prior version's marker — so a re-run reusing the FIRST part would read a prior
+        version's id and collide. Resolved WITHIN the rule: the marker's id is used as-is unless it
+        is already owned by a DIFFERENT version's Dataset row, in which case a deterministic
+        per-version id is substituted (reuse does not depend on the dataset id — downstream keys on
+        the per-part file URLs, which are the store URLs regardless). Idempotent: both branches are
+        deterministic given the write-once markers + skip-if-exists.
         """
         import json as _json
         from backend.models import Dataset
@@ -2092,11 +2081,11 @@ class ProcessVersion(Base):
                         f"{sum(1 for f in all_frags if f.state in terminal)}/{len(all_frags)} terminal")
             return
 
-        # Collect per-output merged parts across all DONE fragments.
-        outputs = {}  # output_name -> {"mime_type", "dataset_name", "parts": {slug: {...}}}
-        for f in all_frags:
-            if f.state != ProcessState.DONE or not f.content_key:
-                continue
+        # Collect per-output merged identity + parts across all DONE fragments, reading fragments in
+        # a stable part_path order so "the first marker supplies the scalars" is deterministic.
+        outputs = {}  # output_name -> {"id", "mime_type", "dataset_name", "files": {}, "parts": {}}
+        for f in sorted((f for f in all_frags if f.state == ProcessState.DONE and f.content_key),
+                        key=lambda f: f.part_path):
             marker_path = f"{storage_base}/{f.output_location}/info.json".split('://', 1)[1]
             try:
                 with fs.open(marker_path, 'r') as fh:
@@ -2104,28 +2093,35 @@ class ProcessVersion(Base):
             except FileNotFoundError:
                 logger.warning(f"DONE fragment {f.content_key} has no store marker at {marker_path}")
                 continue
-            for name, slice_url in (marker.get("outputs") or {}).items():
-                try:
-                    with fs.open(slice_url.split('://', 1)[1], 'r') as fh:
-                        sl = _json.load(fh)
-                except FileNotFoundError:
-                    logger.warning(f"Missing part slice {slice_url} for output {name!r}")
-                    continue
+            for name, sl in (marker.get("outputs") or {}).items():
                 agg = outputs.setdefault(name, {
+                    # Identity from the FIRST marker for this output (process-produced, not backend).
+                    "id": sl.get("id"),
                     "mime_type": sl.get("mime_type"),
                     "dataset_name": sl.get("dataset_name") or name,
+                    "files": {},
                     "parts": {},
                 })
-                # Part keys are distinct per fragment, so this union never collides.
+                # Part keys are distinct per fragment, so these unions never collide. A root
+                # fragment contributes `files`; a line fragment contributes `parts` — union both so
+                # a (rare) rooted fan-out output still assembles correctly.
+                agg["files"].update(sl.get("files") or {})
                 agg["parts"].update(sl.get("parts") or {})
 
         for name, agg in outputs.items():
-            dataset_id = _backend_dataset_id(process.id, self.version, name)
+            # Identity from the first marker; fall back to a deterministic per-version id only when
+            # that id is already owned by another version's row (linked-reuse PK collision).
+            dataset_id = agg["id"] or _backend_dataset_id(process.id, self.version, name)
+            clash = (await db.execute(select(Dataset).where(
+                Dataset.id == dataset_id,
+                Dataset.process_version_id != self.id))).scalar_one_or_none()
+            if clash is not None:
+                dataset_id = _backend_dataset_id(process.id, self.version, name)
             info = {
                 "id": dataset_id,
                 "mime_type": agg["mime_type"],
                 "dataset_name": agg["dataset_name"],
-                "files": {},  # rootless: the merged dataset is parts-only
+                "files": agg["files"],
                 "parts": agg["parts"],
             }
             info_path = (f"{storage_base}/processes/{process.id}/{self.version}"
@@ -2144,7 +2140,7 @@ class ProcessVersion(Base):
                 process_version_id=self.id,
                 dataset_name=agg["dataset_name"],
                 project_id=process.project_id,
-                parts={"files": {}, "parts": agg["parts"]},
+                parts={"files": agg["files"], "parts": agg["parts"]},
             ))
             logger.info(f"Assembled store-sourced dataset {dataset_id} ('{agg['dataset_name']}') "
                         f"from {len(agg['parts'])} part(s) for v{self.version}")

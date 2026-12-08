@@ -154,15 +154,21 @@ A fragment's input and outputs live under a path derived from its key:
   drop it, never leave a premature one. Because a DONE fragment never re-runs, it
   is written exactly once and never overwritten.
 
-Both files are named `info.json` and share one schema (a `{ files, parts }`
-manifest); they are distinguished by **path and role**, not name. The
-per-**fragment** `info.json` at `fragments/{hash}/info.json` is the fragment's
-commit marker; the per-**dataset** `info.json` at the version's
-`datasets/{dataset_id}/` is the manifest the backend produces by the recursive
-merge of the fragments' markers (see [`version-fragments.md`](./version-fragments.md),
-"Output layout and assembly") and which lists the links into the fragment store.
-The merge is a trivial JSON union precisely because a fragment marker is a
-one-part slice of the same manifest schema.
+Both files are named `info.json`; they are distinguished by **path and role**, not
+name. The per-**dataset** `info.json` at the version's `datasets/{dataset_id}/` is
+a `{ id, mime_type, dataset_name, files, parts }` manifest, produced by the backend
+by the recursive merge of the fragments' markers (see
+[`version-fragments.md`](./version-fragments.md), "Output layout and assembly"),
+listing the links into the fragment store. The per-**fragment** `info.json` at
+`fragments/{hash}/info.json` is the fragment's commit marker, **written by the
+winning pod itself** (last, a single atomic `PutObject`). Because one fragment
+commonly produces several output datasets but has exactly one content key, its
+marker wraps per-output **one-part slices** of that same manifest schema in an
+`outputs` map keyed by output name — `{ "outputs": { "<dataset_name>": { id,
+mime_type, dataset_name, files|parts }, … } }`. The merge is a trivial per-output
+JSON union precisely because each slice is a one-part instance of the dataset
+manifest schema. (The backend writes and promotes no marker — it only reads the
+pod's.)
 
 ### Why not move-at-commit, and why not symlinks
 

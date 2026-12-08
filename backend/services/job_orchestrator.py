@@ -66,6 +66,10 @@ def create_job_manifest(docker_image, batch_id, batch_index, process_id, version
         client.V1EnvVar(name="PROCESS_ID", value=str(process_id)),
         client.V1EnvVar(name="VERSION", value=str(version)),
         client.V1EnvVar(name="PROJECT_ID", value=str(project_id)),
+        # The batch's UUID (also this Job's name). The runner uses it as the per-attempt dir in the
+        # content-addressed store: a fan-out fragment writes fragments/{hash}/{BATCH_ID}/… + its
+        # fragments/{hash}/info.json commit marker (see fragment-store.md "On-disk layout").
+        client.V1EnvVar(name="BATCH_ID", value=str(batch_id)),
         client.V1EnvVar(name="PARAMETERS_JSON", value=json.dumps(parameters)),
         # The already-known PUBLIC backend URL (= ${SERVER_URL}/api in prod, see
         # prod/runall-production.sh) — the SAME address the frontend reaches the backend on, through
