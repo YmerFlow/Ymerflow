@@ -214,14 +214,42 @@ export default function ProcessEditor() {
   // just duplicate what's right above it. Only the top level is stripped —
   // per-field title/description (nested in `properties`) must stay.
   const rawSchema = localType ? types[localType]?.schema : null;
-  // Parallelism only does anything for a process that can fan out into more than one pod. A
-  // `never` (or capability-absent) process type always runs as a single pod, so the knob is a
-  // no-op there and is hidden. `always`/`optional` can fan out, so the knob is shown
-  // (docs/plans/parallelization-fanout-mode.md §5).
-  const canFanOut = ["always", "optional"].includes(rawSchema?.["x-fragmentable"]);
-  // The whole-vs-per-part choice is only the user's to make for `optional` types — `always`
-  // and `never` have no choice, so no fan-out control is shown for them.
-  const showFanOutChoice = rawSchema?.["x-fragmentable"] === "optional";
+  // The fan-out checkbox is shown for any fragmentable-aware type (`always`/`optional`/`never`);
+  // a capability-absent (whole-only) type has no parts concept, so neither control appears.
+  const xFragmentable = rawSchema?.["x-fragmentable"];
+  const hasFanOutControl = ["always", "optional", "never"].includes(xFragmentable);
+  // `optional` is the only mode the user controls. `always` forces the box checked, `never`
+  // forces it unchecked — both greyed out (docs/plans/parallelization-fanout-mode.md §5).
+  const fanOutLocked = xFragmentable === "always" || xFragmentable === "never";
+  const fanOutChecked = xFragmentable === "always" ? true
+    : xFragmentable === "never" ? false
+    : !!fragmentable;
+  // Parallelism only does anything when the run actually fans out, so it's shown iff the box is
+  // checked (always → shown, never → hidden, optional → follows the checkbox).
+  const showParallelism = hasFanOutControl && fanOutChecked;
+  // The whole-vs-per-part choice is only the user's to persist for `optional` types — `always`
+  // and `never` defer to the type default (fragmentable serialized as null).
+  const showFanOutChoice = xFragmentable === "optional";
+  // Slider ceiling: how many whole pods the cluster's aggregate CPU can hold at this per-pod
+  // request. Falls back to the single-node ceiling when the cluster reports no aggregate.
+  const aggregateCpu = selectedCluster?.aggregate_max_cpu_cores ?? maxCpu;
+  const maxPods = Math.max(1, Math.floor(aggregateCpu / Math.max(cpuCores, 0.1)));
+  const effectiveParallelism = Math.min(parallelism, maxPods);
+  // Combined help for the single (?) next to the Fan-out checkbox (native-title tooltip,
+  // matching the rest of the codebase — no icon/overlay dependency).
+  const fanOutHelp =
+    "Split the input into its parts and run one job per part, instead of a single run over " +
+    "the whole dataset. Each part's result is reused independently on re-run. Leave unchecked " +
+    "to process the whole dataset in one run.\n\n" +
+    "Parallelism (max pods): the maximum pods to spread this run across. The parts are dealt " +
+    "across up to this many pods, each looping its parts in sequence. 1 runs everything in a " +
+    "single pod. A ceiling, not a guarantee — the cluster admits as many pods as its quota " +
+    "allows. Pod CPU/memory is per-pod, independent of this value.";
+  // Keep parallelism within the live slider ceiling (it shrinks when per-pod cpu grows or a
+  // smaller cluster is picked). One-way clamp, matching how cpu/mem clamp on cluster change.
+  useEffect(() => {
+    if (showParallelism && parallelism > maxPods) setParallelism(maxPods);
+  }, [maxPods, showParallelism]); // eslint-disable-line react-hooks/exhaustive-deps
   // Initial fan-out choice for a type: its x-fragmentable-default ("parts" ⟹ on), else off.
   const defaultFanOut = (type) => {
     const s = types[type]?.schema;
@@ -528,8 +556,8 @@ export default function ProcessEditor() {
               <div className="mb-2"><strong>CPU:</strong> {cpuCores} cores</div>
               <div className="mb-2"><strong>Memory:</strong> {memoryGb} GB</div>
               <div className="mb-2"><strong>Deadline:</strong> {deadlineMinutes} minutes</div>
-              {showFanOutChoice && <div className="mb-2"><strong>Fan-out:</strong> {fragmentable ? "one run per part" : "one whole-dataset run"}</div>}
-              {canFanOut && <div className="mb-2"><strong>Parallelism:</strong> {parallelism} {parallelism === 1 ? "pod" : "pods"}</div>}
+              {hasFanOutControl && <div className="mb-2"><strong>Fan-out:</strong> {fanOutChecked ? "one run per part" : "one whole-dataset run"}</div>}
+              {showParallelism && <div className="mb-2"><strong>Parallelism:</strong> {effectiveParallelism} {effectiveParallelism === 1 ? "pod" : "pods"}</div>}
             </Card.Body>
             {CostDisplay && (
               <Card.Footer className="text-muted">
@@ -611,29 +639,27 @@ export default function ProcessEditor() {
             <input type="number" className="form-control" min="1" {...(maxDeadlineMinutes != null ? { max: maxDeadlineMinutes } : {})}
               value={deadlineMinutes} onChange={e => setDeadlineMinutes(parseInt(e.target.value) || 60)} />
           </div>
-          {showFanOutChoice && (
-          <div className="mb-3 form-check">
-            <input className="form-check-input" type="checkbox" id="fanout-checkbox"
-              checked={!!fragmentable} onChange={e => setFragmentable(e.target.checked)} />
-            <label className="form-check-label" htmlFor="fanout-checkbox">Fan out (one run per part)</label>
-            <div className="form-text">
-              Split the input into its parts and run one job per part, instead of a single
-              run over the whole dataset. Each part's result is reused independently on re-run.
-              Leave unchecked to process the whole dataset in one run.
-            </div>
-          </div>
-          )}
-          {canFanOut && (
+          {hasFanOutControl && (
           <div className="mb-3">
-            <label className="form-label">Parallelism (max pods)</label>
-            <input type="number" className="form-control" min="1" step="1"
-              value={parallelism} onChange={e => setParallelism(Math.max(1, parseInt(e.target.value) || 1))} />
-            <div className="form-text">
-              Maximum pods to spread this run across. Only affects per-part (fan-out) processes:
-              the parts are dealt across up to this many pods, each looping its parts in sequence.
-              1 runs everything in a single pod. A ceiling, not a guarantee — the cluster admits as
-              many pods as its quota allows. Pod CPU/memory is per-pod, independent of this value.
+            <div className="form-check">
+              <input className="form-check-input" type="checkbox" id="fanout-checkbox"
+                checked={fanOutChecked} disabled={fanOutLocked}
+                onChange={e => setFragmentable(e.target.checked)} />
+              <label className="form-check-label" htmlFor="fanout-checkbox">Fan-out (one run per part)</label>
+              <span className="ms-2 text-secondary" title={fanOutHelp}
+                style={{ cursor: 'help', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  width: '1.15em', height: '1.15em', borderRadius: '50%', border: '1px solid currentColor',
+                  fontSize: '0.75em', lineHeight: 1 }}>?</span>
             </div>
+            {showParallelism && (
+            <div className="mt-2 ms-4">
+              <label className="form-label mb-1">
+                Parallelism: {effectiveParallelism} {effectiveParallelism === 1 ? "pod" : "pods"}
+              </label>
+              <input type="range" className="form-range" min="1" max={maxPods} step="1"
+                value={effectiveParallelism} onChange={e => setParallelism(parseInt(e.target.value) || 1)} />
+            </div>
+            )}
           </div>
           )}
           {CostDisplay && (
