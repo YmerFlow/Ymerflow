@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, JSON, Integer, ForeignKey, Enum, Index, UniqueConstraint, Text, select, update, Table, Float
+from sqlalchemy import Column, String, DateTime, JSON, Integer, ForeignKey, Enum, Index, UniqueConstraint, Text, select, update, Table, Float, Boolean
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import relationship, selectinload
@@ -87,41 +87,26 @@ def _narrow_params(obj, manifests: dict, slug: str):
     return obj
 
 
-def _input_is_gridded(manifests: dict) -> bool:
-    """Whether any input part carries a `gridding.bbox` block (⟹ grid-split output).
+def _should_fan_out(cap, fragmentable: bool) -> bool:
+    """Decide whether a version fans out, from its type capability + the resolved per-run
+    `fragmentable` flag (docs/plans/parallelization-fanout-mode.md §4).
 
-    grid-split (docs/plans/parallelization/07-grid-split.md) emits overlapping cell
-    parts, each with a per-part `gridding` block (`{bbox, margin}`). Join detects the
-    same shape the same way (`aem_processes.join_process`). The presence of a
-    `gridding.bbox` on any part is the self-describing marker that the input is gridded.
+    `cap` is the process type's `x-fragmentable` capability declaration (normalized values):
+
+    - **always** → ALWAYS fans out (one run per input part); no per-run choice.
+    - **optional** → the resolved per-run `fragmentable` boolean decides.
+    - **never / absent** (anything else, incl. stale pre-rename values) → NEVER fans out.
+
+    The decision is domain-blind: it is a pure function of the generic capability and the
+    generic flag, with no reference to input shape or any process concept (§4a). `fragmentable`
+    is the value already resolved against the type's `x-fragmentable-default` by the caller
+    (`_fanout_fragments`).
     """
-    return any(
-        isinstance(p, dict) and (p.get("gridding") or {}).get("bbox")
-        for manifest in manifests.values()
-        for p in (manifest.get("parts") or {}).values())
-
-
-def _should_fan_out(cap, params, manifests: dict) -> bool:
-    """Decide whether a version fans out, from its type capability + per-run params +
-    already-read input manifests (docs/plans/parallelization/03 §1, cleanup plan §2.1).
-
-    `cap` is the process type's `x-fragmentable` capability declaration:
-
-    - **parts-only** (`"per_part"` / `"parts-only"`) → ALWAYS fans out.
-    - **either** (`"either"`) → the per-run `per_part` boolean param decides, defaulting
-      to WHOLE (one root fragment) when absent/false. BUT a GRIDDED input (any input part
-      carrying a `gridding.bbox` from grid-split) ALWAYS fans out per cell regardless of
-      that default — per-cell SCI fan-out is driven by the input shape, so the
-      whole-survey default only collapses the per-flightline case, not the gridded one.
-    - **whole-only / absent** (anything else) → NEVER fans out.
-    """
-    if cap in ("per_part", "parts-only"):
+    if cap == "always":
         return True
-    if cap != "either":
-        return False
-    if isinstance(params, dict) and params.get("per_part"):
-        return True
-    return _input_is_gridded(manifests)
+    if cap == "optional":
+        return bool(fragmentable)
+    return False
 
 
 def _canonical_task_doc(process_type: str, env_pin: str, narrowed_params) -> dict:
@@ -444,6 +429,10 @@ class Process(Base):
             dependencies=[],  # Resolved in background
             resource_requests=resource_requests,
             deadline_seconds=deadline_seconds,
+            # Per-run fan-out mode (nullable): what the caller chose, or None to defer to the
+            # type's x-fragmentable-default (resolved at fan-out). A sibling of resource_requests,
+            # never a parameter — see docs/plans/parallelization-fanout-mode.md §3.
+            fragmentable=proc.get("fragmentable"),
             k8s_cluster_id=cluster.id,
             # Attribution for the admin stats dashboard — every version records its submitter.
             created_by=user.id,
@@ -497,6 +486,13 @@ class ProcessVersion(Base):
     # Batch — one Batch is one pod/Job, and those fields are per-pod.
     resource_requests = Column(JSON, default=lambda: {"cpu": "1000m", "memory": "2Gi", "ephemeral-storage": "10Gi"}, nullable=True)
     deadline_seconds = Column(Integer, default=3600, nullable=True)  # 1 hour default
+    # Per-run fan-out mode for an `x-fragmentable: optional` process type
+    # (docs/plans/parallelization-fanout-mode.md §3). A sibling of resource_requests, NOT
+    # a parameter — so it is excluded from the content-key document, exactly like
+    # resource_requests. Nullable: True = fan out per part, False = one whole-dataset run,
+    # NULL = use the type's `x-fragmentable-default` (resolved in _fanout_fragments). Ignored
+    # for `always`/`never`/absent capabilities (they have no per-run choice).
+    fragmentable = Column(Boolean, nullable=True)
     # Which Cluster this version's batch(es) run on. Chosen + validated at submit time, before any
     # Batch exists (Process.create_queued), so it is a requested-run property kept on the version —
     # the Batch resolves its cluster from here via get_cluster_for_process_version(). NULL on rows
@@ -607,6 +603,9 @@ class ProcessVersion(Base):
             "dependencies": self.dependencies,
             "resource_requests": self.resource_requests,
             "deadline_seconds": self.deadline_seconds,
+            # Per-run fan-out mode (nullable bool); a sibling of resource_requests, not a
+            # parameter — docs/plans/parallelization-fanout-mode.md §3.
+            "fragmentable": self.fragmentable,
             "cluster": self.cluster.to_dict() if self.cluster else None,
             "tags": [t.to_dict() for t in self.tags],
             # created_at drives the client's incremental-refetch watermark
@@ -1856,30 +1855,39 @@ class ProcessVersion(Base):
         (part_path, narrowed_params) — one per input part.
 
         A process type declares its fan-out capability as `x-fragmentable` in its
-        schema (baked into environment.process_types): `per_part`/`parts-only` always
-        fans out; `either` reads a per-run `per_part` parameter (default WHOLE), but a
-        GRIDDED input (grid-split cell parts carrying `gridding.bbox`) always fans out
-        per cell regardless; anything else (whole-only / absent) never fans out — see
-        `_should_fan_out`. When fanning out, each dataset-valued parameter is read as an
-        `info.json` manifest; the fragment universe is the UNION of part names across
-        all of them (reuse.md "fragment universe"), and each fragment's inputs are
-        narrowed to that part's data-file URL(s) (absent → null). An input with no parts
-        (a line-less / single-flightline dataset) yields an empty universe → None → the
-        degenerate whole run that writes a root, with no special branch. See
-        docs/plans/parallelization/03-... and cleanup plan §2.1.
+        schema (baked into environment.process_types), normalized to `always` / `optional`
+        / `never` (docs/plans/parallelization-fanout-mode.md §1): `always` fans out
+        unconditionally; `optional` fans out iff the resolved per-run `fragmentable` flag is
+        true; anything else (`never` / absent / stale pre-rename value) never fans out — see
+        `_should_fan_out`. The per-run flag is resolved here: the version's own
+        `self.fragmentable` if set, else the type's `x-fragmentable-default` (`"parts"` ⟹ True,
+        anything else ⟹ False). The decision is domain-blind — no input-shape inspection (§4a).
+
+        When fanning out, each dataset-valued parameter is read as an `info.json` manifest; the
+        fragment universe is the UNION of part names across all of them (reuse.md "fragment
+        universe"), and each fragment's inputs are narrowed to that part's data-file URL(s)
+        (absent → null). An input with no parts (a line-less / single-flightline dataset) yields
+        an empty universe → None → the degenerate whole run that writes a root, with no special
+        branch. See docs/plans/parallelization/03-... and parallelization-fanout-mode.md.
         """
         import fsspec
         import json as _json
         from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
 
-        cap = (((environment.process_types or {}).get(self.type) or {})
-               .get("schema", {}) or {}).get("x-fragmentable")
+        type_schema = (((environment.process_types or {}).get(self.type) or {})
+                       .get("schema", {}) or {})
+        cap = type_schema.get("x-fragmentable")
         params = self.parameters  # storage URLs
-        # whole-only / absent capability never fans out — bail before any storage read.
-        # `either` still needs its input manifests read (to spot a gridded input that
-        # forces per-cell fan-out even when the per_part param defaults to whole), so
-        # only short-circuit the capabilities that can never fan out.
-        if cap not in ("per_part", "parts-only", "either"):
+
+        # Resolve the per-run flag against the type default (only consulted for `optional`).
+        if self.fragmentable is not None:
+            fragmentable = self.fragmentable
+        else:
+            fragmentable = (type_schema.get("x-fragmentable-default") == "parts")
+
+        # Capability + resolved flag decide fan-out, with no storage read and no domain
+        # knowledge. Bail before touching storage when this version does not fan out.
+        if not _should_fan_out(cap, fragmentable):
             return None
 
         info_urls = _collect_info_json_urls(params)
@@ -1897,10 +1905,6 @@ class ProcessVersion(Base):
         for url in info_urls:
             with fs.open(url.split('://', 1)[1], 'r') as f:
                 manifests[url] = _json.load(f)
-
-        # Capability + per-run param + input shape decide fan-out (gridded ⟹ per cell).
-        if not _should_fan_out(cap, params, manifests):
-            return None
 
         part_names = set()
         for manifest in manifests.values():

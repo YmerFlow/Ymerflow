@@ -48,6 +48,7 @@ class ProcessCreate(BaseModel):
     resource_requests: Optional[ResourceRequests] = Field(None, description="Kubernetes resource requests for the job pod. IMPORTANT: always set this explicitly for inversions — the defaults (1 CPU, 2Gi RAM) are only suitable for imports and light processing. For inversions, determine the appropriate CPU and memory based on your dataset size and available environment resources before submitting.")
     deadline_seconds: int = Field(3600, description="Maximum wall-clock time in seconds before the job is killed. Default 3600s (1h) is fine for imports and processing. IMPORTANT: inversions routinely run for hours — a job killed by its deadline produces NO output. Estimate the required time based on your dataset size and set this explicitly before submitting an inversion.")
     cluster: Optional[Ref] = Field(None, description="Cluster to run this job on — {id, [name]}. Obtain from available_clusters. If omitted, the first cluster allowed for this request (by sort_order) is used automatically.")
+    fragmentable: Optional[bool] = Field(None, description="Fan-out mode, only meaningful for process types whose schema declares x-fragmentable: 'optional'. True = run one fragment per input part (fan-out); False = one whole-dataset run. Omit (null) to use the type's default (x-fragmentable-default). Ignored for 'always'/'never'/untagged types.")
 
     model_config = {"extra": "allow", "populate_by_name": True}
 
@@ -387,6 +388,7 @@ class CloneRequest(BaseModel):
     resource_requests: Optional[ResourceRequests] = Field(None, description="Override resource limits for the cloned run. IMPORTANT: always set this for inversions — the source version may have used the small defaults (1 CPU, 2Gi RAM) which are insufficient. Reason about your dataset size and set cpu and memory accordingly before submitting.")
     deadline_seconds: Optional[int] = Field(None, description="Override the deadline (seconds) for the cloned run. IMPORTANT: inversions routinely run for hours — a job killed by deadline produces NO output. Reason about your dataset size and set this explicitly. If omitted, inherits from the source version.")
     cluster: Optional[Ref] = Field(None, description="Override the cluster for the cloned run — {id, [name]}. Obtain from available_clusters. If omitted, inherits the source version's cluster (re-validated; falls back to the first allowed cluster if that cluster is no longer allowed/active).")
+    fragmentable: Optional[bool] = Field(None, description="Override the fan-out mode for the cloned run (only meaningful for x-fragmentable: 'optional' types). True = fan out per part, False = whole-dataset run. If omitted, inherits the source version's choice.")
 
 
 @router.post("/projects/{project_id}/process/{process_id}/versions/{version}/clone", operation_id="clone_process_version", summary="Clone a process version with parameter overrides")
@@ -456,6 +458,11 @@ async def clone_process_version(
         body.cluster.id if body and body.cluster is not None
         else source_version.k8s_cluster_id
     )
+    # Fan-out mode: inherit the source version's choice unless explicitly overridden.
+    fragmentable = (
+        body.fragmentable if body and body.fragmentable is not None
+        else source_version.fragmentable
+    )
 
     # type/environment are per-version now — clone from the SOURCE version, not the process.
     proc = {
@@ -465,6 +472,7 @@ async def clone_process_version(
         "params": http_params,
         "resource_requests": resource_requests,
         "deadline_seconds": deadline_seconds,
+        "fragmentable": fragmentable,
         "cluster": {"id": cluster_id} if cluster_id is not None else None
     }
 

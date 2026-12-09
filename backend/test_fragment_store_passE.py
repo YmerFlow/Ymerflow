@@ -117,7 +117,7 @@ def test_per_line_edit_single_fragment_recompute():
 
             environment = backend.models.Environment(
                 id="env1", name="env", docker_image=ENV_PIN,
-                process_types={PROC_TYPE: {"schema": {"x-fragmentable": "parts-only"}}})
+                process_types={PROC_TYPE: {"schema": {"x-fragmentable": "always"}}})
 
             async def post_edit_dataset(db, project, edit_parts):
                 """POST a per-line edit dataset through the real construction endpoint.
@@ -147,7 +147,7 @@ def test_per_line_edit_single_fragment_recompute():
                                     parameters={"input_data": survey_info, "diff": edit_info},
                                     state=ProcessState.QUEUED)
                 fanout = await pv._fanout_fragments(db, process, environment)
-                assert fanout is not None, "a parts-only process over a parted input must fan out"
+                assert fanout is not None, "an always-fan-out process over a parted input must fan out"
                 async with _no_task_json():
                     res = await pv._resolve_against_store(db, process, PROC_TYPE, ENV_PIN, fanout)
                 # part_path is "parts/<line>" → map back to the line slug.

@@ -93,6 +93,10 @@ export default function ProcessEditor() {
   // parallelism P — concurrency ceiling (how many pods the runnable fragments spread across).
   // Rides in resource_requests next to cpu/memory; positive integer, default 1 (one looping pod).
   const [parallelism, setParallelism] = useState(1);
+  // Per-run fan-out choice for `x-fragmentable: optional` types (platform metadata, NOT a
+  // schema param — docs/plans/parallelization-fanout-mode.md §3/§5). true = fan out per part,
+  // false = one whole-dataset run. Initial state comes from the type's x-fragmentable-default.
+  const [fragmentable, setFragmentable] = useState(false);
   const [clusterId, setClusterId] = useState(null);
   const [showResourceModal, setShowResourceModal] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
@@ -154,6 +158,7 @@ export default function ProcessEditor() {
     setMemoryGb(2);
     setDeadlineMinutes(60);
     setParallelism(1);
+    setFragmentable(false);
     setClusterId(null);
   }, [newProcessToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -181,6 +186,8 @@ export default function ProcessEditor() {
       setParallelism(parseInt(versionObj.resource_requests.parallelism ?? 1) || 1);
     }
     if (versionObj.deadline_seconds != null) setDeadlineMinutes(versionObj.deadline_seconds / 60);
+    // Fan-out choice: the stored value if set, else the type's default (null ⟹ defer to default).
+    setFragmentable(versionObj.fragmentable != null ? versionObj.fragmentable : defaultFanOut(versionObj.type));
     setClusterId(versionObj.cluster?.id ?? null);
   }, [activeProcess?.processId, activeProcess?.version]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -208,11 +215,18 @@ export default function ProcessEditor() {
   // per-field title/description (nested in `properties`) must stay.
   const rawSchema = localType ? types[localType]?.schema : null;
   // Parallelism only does anything for a process that can fan out into more than one pod. A
-  // `whole` (or capability-absent) process type always runs as a single pod, so the knob is a
-  // no-op there and is hidden. `per_part`/`either` can fan out, so the knob is shown (for
-  // `either` it's shown unconditionally — not tied to the per_part toggle; see
-  // docs/plans/parallelization-cleanup.md §2.1).
-  const canFanOut = ["per_part", "parts-only", "either"].includes(rawSchema?.["x-fragmentable"]);
+  // `never` (or capability-absent) process type always runs as a single pod, so the knob is a
+  // no-op there and is hidden. `always`/`optional` can fan out, so the knob is shown
+  // (docs/plans/parallelization-fanout-mode.md §5).
+  const canFanOut = ["always", "optional"].includes(rawSchema?.["x-fragmentable"]);
+  // The whole-vs-per-part choice is only the user's to make for `optional` types — `always`
+  // and `never` have no choice, so no fan-out control is shown for them.
+  const showFanOutChoice = rawSchema?.["x-fragmentable"] === "optional";
+  // Initial fan-out choice for a type: its x-fragmentable-default ("parts" ⟹ on), else off.
+  const defaultFanOut = (type) => {
+    const s = types[type]?.schema;
+    return s?.["x-fragmentable"] === "optional" && s["x-fragmentable-default"] === "parts";
+  };
   const schema = useMemo(() => {
     if (!rawSchema) return null;
     const { title, description, ...rest } = rawSchema;
@@ -232,7 +246,7 @@ export default function ProcessEditor() {
   const applyCandidate = ({ type, field }, item, dict) => {
     const value = field.format === 'dataset' ? dict.url : item.datasetPath;
     if (type === localType) setFormData(fd => ({ ...fd, [field.name]: value }));
-    else { setLocalType(type); setFormData({ [field.name]: value }); }
+    else { setLocalType(type); setFragmentable(defaultFanOut(type)); setFormData({ [field.name]: value }); }
   };
 
   const onEditorDrop = (item, offset) => {
@@ -273,6 +287,9 @@ export default function ProcessEditor() {
       parallelism,
     },
     deadline_seconds: deadlineMinutes * 60,
+    // Fan-out mode is a sibling of resource_requests, not a parameter; only meaningful for
+    // `optional` types (null otherwise — docs/plans/parallelization-fanout-mode.md §3/§5).
+    fragmentable: showFanOutChoice ? fragmentable : null,
     cluster_id: clusterId || null,
     tag_names: selectedTags.map(t => t.name),
   });
@@ -282,6 +299,8 @@ export default function ProcessEditor() {
     setLocalEnvironment(v.environment_id);   // hard pin
     setLocalType(v.type);
     setFormData(v.parameters || {});
+    // Fan-out mode: the stored value if set, else the type's default.
+    setFragmentable(v.fragmentable != null ? v.fragmentable : defaultFanOut(v.type));
 
     // Tags by name: match each stored name against the current project's tags; skip unmatched.
     const matched = (v.tag_names || [])
@@ -336,6 +355,7 @@ export default function ProcessEditor() {
         parallelism,
       },
       deadline_seconds: deadlineMinutes * 60,
+      fragmentable: showFanOutChoice ? fragmentable : null,
       cluster: cluster ? { id: cluster.id, name: cluster.name } : null,
       tags: selectedTags.map(t => ({ name: t.name })),
     };
@@ -356,6 +376,8 @@ export default function ProcessEditor() {
     setLocalEnvironment(env?.id ?? envRef?.id ?? null);
 
     setFormData(body.parameters || {});
+    // Fan-out mode: the body's value if set, else the (edited) type's default.
+    setFragmentable(body.fragmentable != null ? body.fragmentable : defaultFanOut(body.type));
     if (body.resource_requests) {
       const cpuStr = body.resource_requests.cpu ?? "1000m";
       setCpuCores(cpuStr.endsWith('m') ? parseInt(cpuStr) / 1000 : parseFloat(cpuStr));
@@ -386,6 +408,7 @@ export default function ProcessEditor() {
           id: process.id, name: process.name, type: localType,
           environment: { id: localEnvironment }, params: cleanedData,
           resource_requests: resourceRequests, deadline_seconds: deadlineMinutes * 60,
+          fragmentable: showFanOutChoice ? fragmentable : null,
           cluster: clusterId ? { id: clusterId } : null,
         },
         projectId: currentProject
@@ -403,6 +426,7 @@ export default function ProcessEditor() {
           name: processName, type: localType, environment: { id: localEnvironment },
           params: cleanedData, resource_requests: resourceRequests,
           deadline_seconds: deadlineMinutes * 60, cluster: clusterId ? { id: clusterId } : null,
+          fragmentable: showFanOutChoice ? fragmentable : null,
           inputs: [], outputs: []
         },
         projectId: currentProject
@@ -485,7 +509,7 @@ export default function ProcessEditor() {
                 value={localType}
                 disabled={typesLoading}
                 loading={typesLoading}
-                onChange={t => { setLocalType(t); if (!isExisting) setFormData({}); }}
+                onChange={t => { setLocalType(t); setFragmentable(defaultFanOut(t)); if (!isExisting) setFormData({}); }}
               />
             </div>
           )}
@@ -504,6 +528,7 @@ export default function ProcessEditor() {
               <div className="mb-2"><strong>CPU:</strong> {cpuCores} cores</div>
               <div className="mb-2"><strong>Memory:</strong> {memoryGb} GB</div>
               <div className="mb-2"><strong>Deadline:</strong> {deadlineMinutes} minutes</div>
+              {showFanOutChoice && <div className="mb-2"><strong>Fan-out:</strong> {fragmentable ? "one run per part" : "one whole-dataset run"}</div>}
               {canFanOut && <div className="mb-2"><strong>Parallelism:</strong> {parallelism} {parallelism === 1 ? "pod" : "pods"}</div>}
             </Card.Body>
             {CostDisplay && (
@@ -586,6 +611,18 @@ export default function ProcessEditor() {
             <input type="number" className="form-control" min="1" {...(maxDeadlineMinutes != null ? { max: maxDeadlineMinutes } : {})}
               value={deadlineMinutes} onChange={e => setDeadlineMinutes(parseInt(e.target.value) || 60)} />
           </div>
+          {showFanOutChoice && (
+          <div className="mb-3 form-check">
+            <input className="form-check-input" type="checkbox" id="fanout-checkbox"
+              checked={!!fragmentable} onChange={e => setFragmentable(e.target.checked)} />
+            <label className="form-check-label" htmlFor="fanout-checkbox">Fan out (one run per part)</label>
+            <div className="form-text">
+              Split the input into its parts and run one job per part, instead of a single
+              run over the whole dataset. Each part's result is reused independently on re-run.
+              Leave unchecked to process the whole dataset in one run.
+            </div>
+          </div>
+          )}
           {canFanOut && (
           <div className="mb-3">
             <label className="form-label">Parallelism (max pods)</label>
