@@ -76,7 +76,14 @@ describe('editedVersionRequest', () => {
       id: 'p1', name: 'Manual cull', type: 'yf_process_tem', environment: { id: 'env1' },
       params: { input_data: 'u0', diff: ['d1', 'd2'] },
       resource_requests: edited.resource_requests, deadline_seconds: 14400, cluster: { id: 'c2' },
+      fragmentable: null,
     });
+  });
+
+  it('carries the edited version\'s fan-out mode forward (not dropped to null)', () => {
+    expect(editedVersionRequest(proc, { ...edited, fragmentable: true }, edits, undefined).fragmentable).toBe(true);
+    expect(editedVersionRequest(proc, { ...edited, fragmentable: false }, edits, undefined).fragmentable).toBe(false);
+    expect(editedVersionRequest(proc, edited, edits, undefined).fragmentable).toBe(null);
   });
 
   it('leaves what the version does not have to the server defaults, never sending a null deadline', () => {

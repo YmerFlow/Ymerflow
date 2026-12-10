@@ -7,6 +7,7 @@ from typing import Dict, Any, Optional
 import uuid
 import enum
 import asyncio
+import re
 
 from backend.database import Base
 
@@ -33,6 +34,35 @@ def _iso8601_duration(delta: timedelta) -> str:
         # Drop trailing ".0" for whole-second durations, keep fractions otherwise.
         parts.append(f"{seconds:g}S")
     return f"{sign}PT{''.join(parts)}"
+
+
+# The first `/datasets/{id}/` dir prefix of a URL (non-greedy, so a part file such as
+# `.../datasets/{id}/parts/{slug}/data.msgpack` still derives the dataset-root manifest, not a
+# nested dir). Group 1 is the prefix up to and including that trailing slash.
+_DATASET_DIR_RE = re.compile(r"^(.*?/datasets/[^/]+/)")
+
+
+def _is_dataset_url(value) -> bool:
+    """Whether a parameter value is any file URL under a `/datasets/{id}/` dir.
+
+    Broader than `_is_info_json_url`: matches the `info.json` manifest, a `root.msgpack`
+    root file (the legacy committed form), and per-part files alike — any
+    `<scheme>://.../datasets/{id}/...` or HTTP `/files/.../datasets/{id}/...` URL. The
+    coordinator keys on this (not on "ends in info.json") so a legacy root-file param is
+    resolved/narrowed via its sibling manifest instead of riding through un-narrowed. See
+    docs/plans/parallelization/10-dataset-param-canonical-form.md §3.
+    """
+    return isinstance(value, str) and bool(_DATASET_DIR_RE.match(value))
+
+
+def _derive_manifest_url(value: str) -> str:
+    """The `.../datasets/{id}/info.json` manifest URL for any dataset file URL.
+
+    Same split logic as `Dataset._derive_info_url`, but keyed off the URL alone (the id is
+    read from the path, not a Dataset row): for an `info.json` value it is idempotent; for a
+    `root.msgpack`/part value it yields the sibling manifest.
+    """
+    return _DATASET_DIR_RE.match(value).group(1) + "info.json"
 
 
 def _is_info_json_url(value) -> bool:
@@ -64,18 +94,40 @@ def _collect_info_json_urls(obj, found=None) -> set:
     return found
 
 
-def _narrow_params(obj, manifests: dict, slug: str):
-    """A deep copy of `obj` with each dataset `info.json` URL replaced by that
-    part's primary data-file URL (or None if the input has no part by that name).
+def _collect_manifest_urls(obj, found=None) -> set:
+    """Every distinct derived `info.json` manifest URL for the dataset file URLs in `obj`.
 
-    `manifests` maps info.json URL → its parsed manifest. The substituted value is
-    the part's msgpack (the manifest's top-level `mime_type` key of the part's
-    `files` map); an absent part narrows to None — "this input has no part by this
-    name" — which a fragmentable process treats as an empty input for that part
-    (see reuse.md "fragment universe", decision 5).
+    Unlike `_collect_info_json_urls` this matches ANY `/datasets/{id}/` file (info.json,
+    root.msgpack, or part) and collects its derived manifest URL — so a legacy root-file
+    param is read as a manifest and fans out correctly. Deduped by derived URL, so two params
+    pointing at different files of the same dataset trigger a single manifest read.
     """
-    if _is_info_json_url(obj):
-        manifest = manifests[obj]
+    if found is None:
+        found = set()
+    if _is_dataset_url(obj):
+        found.add(_derive_manifest_url(obj))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_manifest_urls(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_manifest_urls(v, found)
+    return found
+
+
+def _narrow_params(obj, manifests: dict, slug: str):
+    """A deep copy of `obj` with each dataset URL replaced by that part's primary data-file
+    URL (or None if the input has no part by that name).
+
+    `manifests` maps derived info.json URL → its parsed manifest. The substituted value is
+    the part's msgpack (the manifest's top-level `mime_type` key of the part's `files` map);
+    an absent part narrows to None — "this input has no part by this name" — which a
+    fragmentable process treats as an empty input for that part (see reuse.md "fragment
+    universe", decision 5). Keyed on `_is_dataset_url` (not just info.json), so a legacy
+    `root.msgpack` param narrows via its sibling manifest exactly like an info.json one.
+    """
+    if _is_dataset_url(obj):
+        manifest = manifests[_derive_manifest_url(obj)]
         part = (manifest.get("parts") or {}).get(slug)
         if not part:
             return None
@@ -84,6 +136,38 @@ def _narrow_params(obj, manifests: dict, slug: str):
         return {k: _narrow_params(v, manifests, slug) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_narrow_params(v, manifests, slug) for v in obj]
+    return obj
+
+
+def _resolve_root_params(obj, manifests: dict):
+    """A deep copy of `obj` with each dataset `info.json` URL resolved to its root data-file
+    URL (`manifest["files"][mime_type]` = `root.msgpack`), for a NON-fan-out launch.
+
+    `run()` always wants a `.msgpack`, never an info.json (plan 10 "the key observation"):
+
+    - An `info.json` value is resolved to its root file via `manifests` (keyed by the derived
+      manifest URL, which for an info.json value is itself). A **rootless** dataset (no entry
+      for `mime_type` under `files`) raises — you cannot hand a rootless dataset whole to a
+      non-fragmenting `run()` (plan 10 §4); failing loud beats an un-openable reference that
+      fails obscurely downstream.
+    - A data-file dataset value (legacy `root.msgpack` / a part) passes through verbatim — it
+      is already openable, so this incurs no manifest read (plan 10 §3 optimisation; callers
+      only read manifests for the info.json values actually present).
+    """
+    if _is_dataset_url(obj):
+        if not _is_info_json_url(obj):
+            return obj  # already a data file — openable as-is, no resolution needed
+        manifest = manifests[_derive_manifest_url(obj)]
+        root = (manifest.get("files") or {}).get(manifest.get("mime_type"))
+        if root is None:
+            raise ValueError(
+                f"Dataset {obj} is rootless (no root data file) and cannot be passed whole to a "
+                f"non-fan-out run; re-run this version fragmentable (fan out per part) instead.")
+        return root
+    if isinstance(obj, dict):
+        return {k: _resolve_root_params(v, manifests) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_root_params(v, manifests) for v in obj]
     return obj
 
 
@@ -1607,12 +1691,15 @@ class ProcessVersion(Base):
                 # batch_specs: ordered list of (Batch, launch_parameters) handed to create_job.
                 if fanout is None:
                     # Degenerate / whole-dataset: exactly one fragment (root) → one batch regardless
-                    # of P, sent as today's EXACT bare payload (byte-identical to the pre-fan-out
-                    # path — an old-environment runner reads it unchanged).
+                    # of P. The launch payload resolves each dataset `info.json` param to its root
+                    # `.msgpack` (plan 10 §2) so an old-environment runner reads an openable data
+                    # file, never a manifest; a legacy data-file param passes through verbatim, so a
+                    # pre-plan-10 process still launches byte-identically with zero new reads.
                     batch = _new_batch(0)
                     for fragment in process_version.fragments:
                         fragment.batch_id = batch.id
-                    batch_specs = [(batch, process_version.parameters)]
+                    launch_parameters = await process_version._resolve_launch_params(db, process)
+                    batch_specs = [(batch, launch_parameters)]
                 else:
                     # Fan-out + content-addressed store resolution (subplan 05). Replace the
                     # placeholder root fragment(s), then resolve each fragment's content key against
@@ -1896,8 +1983,8 @@ class ProcessVersion(Base):
         if not _should_fan_out(cap, fragmentable):
             return None
 
-        info_urls = _collect_info_json_urls(params)
-        if not info_urls:
+        manifest_urls = _collect_manifest_urls(params)
+        if not manifest_urls:
             return None
 
         storage_base = await get_storage_base_url(db, process.project_id)
@@ -1908,7 +1995,7 @@ class ProcessVersion(Base):
         await db.commit()
 
         manifests = {}
-        for url in info_urls:
+        for url in manifest_urls:
             with fs.open(url.split('://', 1)[1], 'r') as f:
                 manifests[url] = _json.load(f)
 
@@ -1920,6 +2007,44 @@ class ProcessVersion(Base):
 
         return [(f"parts/{slug}", _narrow_params(params, manifests, slug))
                 for slug in sorted(part_names)]
+
+    async def _resolve_launch_params(self, db: AsyncSession, process: "Process"):
+        """The NON-fan-out launch payload: stored params with each dataset `info.json` param
+        resolved to its root data-file `.msgpack` (plan 10 §2).
+
+        `run()` always wants a `.msgpack`, never an info.json — the info.json manifest is a
+        coordinator-layer artifact that only reaches `run()` by accident when params pass
+        through verbatim (plan 10 "the key observation"). This resolves it symmetrically with
+        the fan-out path: there each param narrows to its part file; here each resolves to its
+        root file. Old-environment runners therefore never see info.json.
+
+        The optimisation (plan 10 §3): only `info.json` values need a manifest read; a legacy
+        data-file param (`root.msgpack`/part) is already openable and passes through verbatim,
+        so the common whole-dataset path with a legacy param does zero new storage reads. A
+        rootless dataset or an unreadable manifest raises loudly (§4) rather than launching an
+        un-openable reference. Stored `ProcessVersion.parameters` are untouched — only this
+        launch payload is resolved, exactly as the fan-out path only resolves into launch_lists.
+        """
+        import fsspec
+        import json as _json
+        from backend.services.storage_service import get_storage_base_url, get_fsspec_storage_options
+
+        info_urls = _collect_info_json_urls(self.parameters)
+        if not info_urls:
+            # Nothing to resolve (no params, or all data-file/legacy) — today's bare payload.
+            return self.parameters
+
+        storage_base = await get_storage_base_url(db, process.project_id)
+        storage_options = await get_fsspec_storage_options(db, process.project_id)
+        fs = fsspec.filesystem(storage_base.split('://')[0], **storage_options)
+        # Commit before the synchronous storage reads (same discipline as _fanout_fragments).
+        await db.commit()
+
+        manifests = {}
+        for url in info_urls:
+            with fs.open(url.split('://', 1)[1], 'r') as f:
+                manifests[url] = _json.load(f)
+        return _resolve_root_params(self.parameters, manifests)
 
     @staticmethod
     def _store_output_location(content_key: str) -> str:

@@ -268,11 +268,14 @@ export default function ProcessEditor() {
   const { droppedDict } = useDatasetLookup();
   const [typeMenu, setTypeMenu] = useState(null);
 
-  // value: for a URL field, the dict's canonical dataset URL (exactly what a manual
-  // DatasetSelector pick stores, so the widget resolves it); for a datasetPath field,
+  // value: for a URL field, the dataset's info.json manifest URL — the one canonical
+  // committed form (exactly what a manual DatasetSelector pick stores), which represents
+  // rooted and rootless datasets alike and which the backend resolves to a .msgpack at
+  // launch (docs/plans/parallelization/10-dataset-param-canonical-form.md). Falls back to
+  // the root `url` only if a dataset somehow exposes no info_url. For a datasetPath field,
   // the pinned <proc>.<ver>.<ds> path.
   const applyCandidate = ({ type, field }, item, dict) => {
-    const value = field.format === 'dataset' ? dict.url : item.datasetPath;
+    const value = field.format === 'dataset' ? (dict.info_url || dict.url) : item.datasetPath;
     if (type === localType) setFormData(fd => ({ ...fd, [field.name]: value }));
     else { setLocalType(type); setFragmentable(defaultFanOut(type)); setFormData({ [field.name]: value }); }
   };

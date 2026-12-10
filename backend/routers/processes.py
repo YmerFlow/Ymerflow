@@ -90,8 +90,9 @@ async def create_process(
       set cpu, memory, and deadline_seconds accordingly. A job killed by its deadline or
       OOM-killed produces NO output and must be restarted from scratch.
 
-    For input_data fields (schema property with x-format: dataset), pass the 'url' field
-    from get_dataset — NOT the /projects/{project_id}/dataset/{id} URL from get_process outputs directly.
+    For input_data fields (schema property with x-format: dataset), pass the `info_url` field
+    from get_dataset — NOT the 'url' field and NOT the /projects/{project_id}/dataset/{id} URL
+    from get_process outputs directly.
     On failure, call get_process_logs(project_id, process_id, version) to diagnose.
     """
     environment_id = proc.environment.id

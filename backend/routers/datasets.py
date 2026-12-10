@@ -183,7 +183,10 @@ async def get_dataset(
     This URL can be downloaded directly with curl — no authentication is required:
         curl "{url}" -o /tmp/result.msgpack
 
-    Use the 'url' field as input_data when passing this dataset to create_process.
+    Use the `info_url` field as input_data when passing this dataset to create_process.
+    `info_url` is the dataset's info.json manifest — the one canonical reference form (it
+    represents rooted and rootless datasets alike, and the backend resolves it to the right
+    data file at launch). The `url` field is for direct download only, NOT for input_data.
 
     The `files` dict in the response (nested under `"files"` at the root and under
     `"parts".<name>."files"` for each part) may contain a key

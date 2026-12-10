@@ -266,6 +266,9 @@ export function editedVersionRequest(proc, editedVer, edits, schema) {
     params: editedParameters(editedVer, edits, schema),
     resource_requests: editedVer.resource_requests ?? null,
     cluster: editedVer.cluster?.id ? { id: editedVer.cluster.id } : null,
+    // Carry the edited version's fan-out mode forward so a saved edit preserves it rather
+    // than dropping to null (which would re-derive the type default) — plan 10 secondary fix.
+    fragmentable: editedVer.fragmentable ?? null,
   };
   if (editedVer.deadline_seconds != null) request.deadline_seconds = editedVer.deadline_seconds;
   return request;
