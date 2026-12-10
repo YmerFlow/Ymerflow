@@ -121,5 +121,14 @@ export default function CustomForm(props) {
     templates={customTemplates}
     onSubmit={handleSubmit}
     transformErrors={props.transformErrors || transformErrors}
+    // Don't pad/merge an array schema's `default` into existing formData
+    // item-by-item. A field's array `default` (e.g. a pipeline `steps` schema's
+    // bundled pipeline) must only seed a brand-new, absent field — never overlay
+    // onto a loaded array when editing. Without this, RJSF merges default[i] into
+    // the user's step[i], so each step ends up with two keys and fails every
+    // single-key `additionalProperties:false` anyOf branch.
+    experimental_defaultFormStateBehavior={
+      props.experimental_defaultFormStateBehavior || { arrayMinItems: { populate: 'never' } }
+    }
   />;
 }
