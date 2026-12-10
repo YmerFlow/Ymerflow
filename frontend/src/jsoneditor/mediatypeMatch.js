@@ -7,7 +7,12 @@
 // (search results, carrying `.parts`) and a Dataset instance (same `.parts`).
 export function rootPartMediatypes(ds) {
   const parts = (ds && ds.parts) || {};
-  if (parts.files) return Object.keys(parts.files);                 // new format
+  if (parts.files && Object.keys(parts.files).length) return Object.keys(parts.files); // rooted
+  // Rootless (fan-out) dataset: the root `files` is empty and the data lives in
+  // per-part fragments. Every part exposes the same media types, so the first
+  // one speaks for all of them.
+  const firstPart = parts.parts && Object.values(parts.parts)[0];
+  if (firstPart && firstPart.files) return Object.keys(firstPart.files);
   if (parts[""] && parts[""].mime_type) return [parts[""].mime_type]; // old format
   return [];
 }
