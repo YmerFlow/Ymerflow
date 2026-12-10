@@ -2,6 +2,7 @@ import React, { useContext, useState, useEffect } from 'react';
 import { ProcessContext } from '../ProcessContext';
 import { Collapse } from 'react-bootstrap';
 import { getDataset } from '../datamodel/api';
+import { datasetIdFromRefUrl } from '../datamodel/datasetUrl';
 import { resolveProcessRef } from '../datamodel/processRef';
 
 // The parts structure keys files by MIME type, which is an implementation detail — show a
@@ -70,8 +71,8 @@ export default function Export({ processRef }) {
       setLoading(true);
       try {
         const datasetPromises = Object.entries(versionObj.outputs).map(async ([name, url]) => {
-          // Extract dataset ID from URL
-          const datasetId = url.split('/').pop();
+          // The outputs map is always a reference URL (build_outputs) → a dataset row.
+          const datasetId = datasetIdFromRefUrl(url);
           try {
             const dataset = await getDataset(datasetId, currentProject);
             return dataset;

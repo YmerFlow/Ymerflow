@@ -107,6 +107,11 @@ def storage_url_to_http_url(storage_url: str) -> str:
     """Convert a storage URL to the auth-free HTTP `/files/` URL, stripping whatever scheme it
     carries (s3/gs/az/file — all map to the same `/files/<bucket>/<rest>` shape).
 
+    This is the sole producer of the FILE URL role (pointing at a file) — the form used in
+    dataset parts, a dataset's url/info_url, and current param values. It is distinct from the
+    REFERENCE URL role (build_outputs, pointing at a dataset row); the two are coexisting roles,
+    not an old/new format migration.
+
     Examples:
         s3://project-bucket/processes/proc-123/datasets/ds-456/root.msgpack
         -> http://localhost:8000/files/project-bucket/processes/proc-123/datasets/ds-456/root.msgpack

@@ -1,6 +1,7 @@
 import React, { useState, useContext } from 'react';
 import DatasetSelector from '../../jsoneditor/DatasetSelector';
 import { loadDataset } from '../../datamodel/dataset';
+import { datasetIdFromFileUrl } from '../../datamodel/datasetUrl';
 import { XYZ } from '../../datamodel/libaarhusxyz';
 import { packBinary } from 'msgpack-numpy-js';
 import { ProcessContext } from '../../ProcessContext';
@@ -24,22 +25,9 @@ function LoadModelDialog({ onClose, onLoad }) {
     setError(null);
 
     try {
-      // Extract dataset ID from URL - handle both old and new formats
-      // Old format: http://localhost:8000/dataset/{id}
-      // New format: http://localhost:8000/files/.../datasets/{id}/...
-      let datasetId = null;
-
-      // Try new format first
-      let match = selectedDatasetUrl.match(/\/datasets\/([^/]+)\//);
-      if (match) {
-        datasetId = match[1];
-      } else {
-        // Try old format
-        match = selectedDatasetUrl.match(/\/dataset\/([^/?]+)/);
-        if (match) {
-          datasetId = match[1];
-        }
-      }
+      // selectedDatasetUrl is transient DatasetSelector state (never a persisted param), so it
+      // is always a file URL — /files/.../datasets/{id}/... → a file.
+      const datasetId = datasetIdFromFileUrl(selectedDatasetUrl);
 
       if (!datasetId) {
         throw new Error(`Invalid dataset URL format: ${selectedDatasetUrl}`);

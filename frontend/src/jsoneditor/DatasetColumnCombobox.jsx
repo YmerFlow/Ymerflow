@@ -2,6 +2,7 @@ import React, { useState, useContext, useRef, useEffect, useMemo } from 'react';
 import { ProcessContext } from '../ProcessContext';
 import { loadDataset } from '../datamodel/dataset';
 import { encodeSeg } from '../datamodel/datasetPath';
+import { datasetIdFromRefUrl } from '../datamodel/datasetUrl';
 import { resolveProcessPath, resolveDatasetPath, relativeDatasetPathFromCurrent, versionChildren,
   toPinnedPath, toRelativePath } from '../datamodel/processRef';
 import { asList, normalizeOut } from '../datamodel/pathList';
@@ -137,7 +138,7 @@ export default function DatasetColumnCombobox({ value, onChange, mode, targetMed
       const dsObj = datasetObjects?.[dsName];
       return dsObj ? datasetMatchesMediatypes(dsObj, targetMediatypes) : true;
     }
-    const ds = datasetById.get(outputUrl.split('/').pop());
+    const ds = datasetById.get(datasetIdFromRefUrl(outputUrl));
     return ds ? datasetMatchesMediatypes(ds, targetMediatypes) : true;
   };
   const [lazilyLoadedColumns, setLazilyLoadedColumns] = useState(new Map());

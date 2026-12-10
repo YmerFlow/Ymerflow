@@ -20,6 +20,7 @@
 // resolveProcessPath / resolveDatasetPath implement this; resolveProcessRef is the
 // unchanged base-only helper (callers that never walk still use it).
 import { encodeSeg } from './datasetPath';
+import { datasetIdFromRefUrl } from './datasetUrl';
 
 export function resolveProcessRef(value, activeProcess, processes) {
   let processId, version;
@@ -117,7 +118,7 @@ function datasetResult(cur, datasetName, url, consumed) {
     version: cur.versionObj.version,
     versionObj: cur.versionObj,
     datasetName,
-    datasetId: url ? url.split('/').pop() : undefined,
+    datasetId: datasetIdFromRefUrl(url) ?? undefined,
     consumed,
   };
 }

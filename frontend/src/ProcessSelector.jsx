@@ -1,6 +1,7 @@
 import React, { useContext, useState, useEffect, useRef } from 'react';
 import { ProcessContext } from './ProcessContext';
 import { useIsMobile } from './hooks/useIsMobile';
+import { datasetIdFromRefUrl } from './datamodel/datasetUrl';
 
 export default function ProcessSelector() {
   const isMobile = useIsMobile();
@@ -71,12 +72,8 @@ export default function ProcessSelector() {
 
       for (const datasetUrl of Object.values(versionData.outputs)) {
         try {
-          // The dataset id is the URL's last path segment (works for both the
-          // /projects/{project_id}/dataset/{id} metadata URL and the /files/.../datasets/{id}/...
-          // storage URL format).
-          const datasetId = datasetUrl.includes('/datasets/')
-            ? datasetUrl.match(/\/datasets\/([^/]+)\//)?.[1]
-            : datasetUrl.split('/').pop();
+          // The outputs map is always a reference URL (build_outputs) → a dataset row.
+          const datasetId = datasetIdFromRefUrl(datasetUrl);
           if (!datasetId) continue;
 
           const { loadDataset } = await import('./datamodel/dataset');

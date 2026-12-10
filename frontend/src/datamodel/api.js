@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { unpackBinary } from 'msgpack-numpy-js';
+import { datasetIdFromRefUrl } from './datasetUrl';
 
 // API URL from environment variable, fallback to localhost for development.
 // In production (nginx proxy mode) this is set to "/api" at build time.
@@ -425,18 +426,8 @@ export async function getProcessOutputDatasets(process, version, projectId) {
   }
 
   const datasetPromises = Object.entries(versionObj.outputs).map(async ([name, url]) => {
-    // Extract dataset ID from URL (supports both old and new formats)
-    let datasetId;
-    if (url.includes('/datasets/')) {
-      // New format: /files/.../datasets/{id}/...
-      const match = url.match(/\/datasets\/([^/]+)\//);
-      if (match) {
-        datasetId = match[1];
-      }
-    } else {
-      // Old format: /projects/{project_id}/dataset/{id}
-      datasetId = url.split('/').pop();
-    }
+    // The outputs map is always a reference URL (build_outputs) → a dataset row.
+    const datasetId = datasetIdFromRefUrl(url);
 
     if (datasetId) {
       const dataset = await getDataset(datasetId, projectId);

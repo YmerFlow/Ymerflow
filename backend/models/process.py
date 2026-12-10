@@ -262,8 +262,10 @@ class Process(Base):
         def find_dataset_urls(obj, path=""):
             """Recursively find dataset URLs in nested structures"""
             if isinstance(obj, str):
-                # Match both old format (/projects/{project_id}/dataset/{id}) and new format
-                # (/files/.../datasets/{id}/...)
+                # A dataset param's current form is a FILE URL (/files/.../datasets/{id}/...). The
+                # reference-URL form (/projects/{project_id}/dataset/{id}) is backwards-compat for
+                # params persisted before the 137e8c3 storage-URL refactor — not a role
+                # distinction; both are matched here so old projects keep resolving dependencies.
                 import re
                 from backend.config import settings
                 dataset_url_pattern = re.compile(
@@ -273,14 +275,14 @@ class Process(Base):
 
                 dataset_url_match = dataset_url_pattern.match(obj)
                 if dataset_url_match:
-                    # Old format: extract dataset_id from URL
+                    # Reference URL (legacy persisted param): extract dataset_id from URL
                     dataset_id = dataset_url_match.group(1)
                     dependencies.append({
                         "source_dataset_id": dataset_id,
                         "target_param_name": path
                     })
                 elif obj.startswith(files_url_prefix) and "/datasets/" in obj:
-                    # New format: extract dataset_id from path
+                    # File URL (current form): extract dataset_id from path
                     import re
                     match = re.search(r'/datasets/([^/]+)/', obj)
                     if match:
@@ -525,6 +527,10 @@ class ProcessVersion(Base):
 
     def build_outputs(self, project_id: str) -> dict:
         """Build the {output_name: /projects/{id}/dataset/{id} URL} map for this version.
+
+        The values are REFERENCE URLs (pointing at a dataset row), never file URLs: the
+        outputs map is always a reference URL. This is the sole producer of that role, so
+        every outputs-map consumer can resolve the id by the last path segment.
 
         Factored out of to_dict so the terse get_process_version_outputs endpoint can
         reuse it. Requires self.datasets to be eagerly loaded.

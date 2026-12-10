@@ -5,6 +5,7 @@ import TagSelector from './TagSelector';
 import StateBadge from './StateBadge';
 import { contrastText } from './mimeColors';
 import { encodeSeg } from '../../datamodel/datasetPath';
+import { datasetIdFromRefUrl } from '../../datamodel/datasetUrl';
 import { useDatasetDragSource } from '../../dnd/datasetDnd';
 
 // One output-dataset box on a node's right edge. It is a dataset drag source (drop
@@ -148,7 +149,7 @@ const ProcessNode = React.memo(({ data }) => {
         // Color the dataset box by its dataset's main mime type (falls back to the
         // default label style when the dataset's color isn't known yet).
         const outputUrl = versionObj?.outputs?.[name];
-        const datasetId = outputUrl ? outputUrl.split('/').pop() : null;
+        const datasetId = datasetIdFromRefUrl(outputUrl);
         const bg = (datasetId && datasetColorById?.get(datasetId)) || null;
         // Dataset path PlotView expects for a pinned (other-process) output.
         const datasetPath = `${encodeSeg(process.name)}.${selectedVersion}.${encodeSeg(name)}`;

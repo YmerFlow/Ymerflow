@@ -5,6 +5,7 @@
 // - in a process-level `diff` list (`apply_manual_edits`), one URL per save, replayed in
 //   order. Each of those diffs holds only the edits of its own round.
 import { resolveDatasetPath } from './processRef';
+import { datasetIdFromRefUrl } from './datasetUrl';
 
 // What a plot's edits belong to. Edits are stored under the plot layer's dataset
 // path — "current.<dataset>", "<process>.<version>.<dataset>", or a graph walk such
@@ -402,17 +403,6 @@ export function datasetDiffEqual(a, b) {
 // the diff up under this key (backend `part_path`/part sentinel). See cleanup plan §5.2.
 const ROOT_PART = 'root';
 
-export function datasetIdFromUrl(url) {
-  if (!url) return null;
-  // New format: /files/.../datasets/{id}/...  — old format: /projects/{pid}/dataset/{id}
-  // (both in use; mirror the dual-format handling in api.js getProcessOutputs).
-  if (url.includes('/datasets/')) {
-    const m = url.match(/\/datasets\/([^/]+)\//);
-    return m ? m[1] : null;
-  }
-  return url.split('/').pop() || null;
-}
-
 // Each part's apply_idx (the global sounding indices of its soundings, in part order) for
 // the parts needed to cover `editedGlobals`, scanning the edited (save-point output) dataset's
 // parts and stopping once every edited global is located. Returns { [slug]: apply_idx }.
@@ -459,7 +449,7 @@ async function loadPrevEditParts(prevInfoUrl, XYZ) {
 // lines, omits reverted ones; chains off the previous edit dataset.
 export async function buildPerLineEditDataset({ editedVer, datasetName, datasetDiff, prevInfoUrl, projectId, loadDataset, XYZ, uploadFile, createDataset }) {
   const outUrl = editedVer.outputs?.[datasetName];
-  const datasetId = datasetIdFromUrl(outUrl);
+  const datasetId = datasetIdFromRefUrl(outUrl);
   if (!datasetId) throw new Error(`could not resolve the dataset id of "${datasetName}"`);
   const datasetObj = await loadDataset(datasetId, projectId);
 
@@ -529,7 +519,7 @@ export async function loadPerLineEdit({ infoUrl, editedVer, datasetName, project
   const slugs = Object.keys(parts);
   if (slugs.length === 0) return {};
 
-  const datasetId = datasetIdFromUrl(editedVer.outputs?.[datasetName]);
+  const datasetId = datasetIdFromRefUrl(editedVer.outputs?.[datasetName]);
   const datasetObj = datasetId ? await loadDataset(datasetId, projectId) : null;
 
   const perLine = {};

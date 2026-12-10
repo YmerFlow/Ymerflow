@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useContext } from 'react';
 import { Form } from 'react-bootstrap';
 import { ProcessContext } from '../ProcessContext';
 import { API, getDataset } from '../datamodel/api';
+import { datasetIdFromFileUrl, datasetIdFromRefUrl } from '../datamodel/datasetUrl';
 import { useSearchDatasets } from '../datamodel/useQueries';
 import { datasetMatchesMediatypes } from './mediatypeMatch';
 import { useDatasetDrop } from '../dnd/datasetDnd';
@@ -44,26 +45,20 @@ export default function DatasetSelector({ value, onChange, id, required, targetM
     currentProject
   );
 
-  // Load display value when component mounts with existing value
+  // Load display value when component mounts with existing value.
   useEffect(() => {
     if (value && value.startsWith(apiBase + '/')) {
-      // Check if this is a dataset URL (contains /datasets/ in path)
+      // `value` is a persisted param. The current form is a file URL (onChange always writes
+      // ds.info_url || ds.url / item.url). The /dataset/{id} reference-URL branch is
+      // backwards-compatibility for params persisted before the 137e8c3 storage-URL refactor
+      // (a dataset then committed its url in that shape) — not a role distinction.
+      let datasetId = null;
       if (value.includes('/datasets/')) {
-        // Extract dataset ID from new format: /files/.../datasets/{id}/...
-        const match = value.match(/\/datasets\/([^/]+)\//);
-        if (match) {
-          const datasetId = match[1];
-          getDataset(datasetId, currentProject)
-            .then(ds => {
-              const display = `${ds.process_name} / v${ds.process_version} / ${ds.dataset_name}`;
-              setDisplayValue(display);
-              setSearchText(display);
-            })
-            .catch(err => console.error('Failed to load dataset:', err));
-        }
+        datasetId = datasetIdFromFileUrl(value);
       } else if (value.startsWith(apiBase + '/dataset/') || /\/projects\/[^/]+\/dataset\//.test(value)) {
-        // Old format compatibility
-        const datasetId = value.split('/').pop();
+        datasetId = datasetIdFromRefUrl(value);
+      }
+      if (datasetId) {
         getDataset(datasetId, currentProject)
           .then(ds => {
             const display = `${ds.process_name} / v${ds.process_version} / ${ds.dataset_name}`;

@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import TagSelector from './TagSelector';
 import DraggableDataset from './DraggableDataset';
 import { encodeSeg } from '../../datamodel/datasetPath';
+import { datasetIdFromRefUrl } from '../../datamodel/datasetUrl';
 
 // Info popup opened by a tree node's info icon. Shows the process type, its input
 // datasets (display-only) and output datasets (draggable, same payload as graph mode),
@@ -79,7 +80,7 @@ export default function ProcessInfoPopover({
           <div style={{ display: 'flex', flexWrap: 'wrap' }}>
             {outputNames.map((name) => {
               const outputUrl = versionObj?.outputs?.[name];
-              const datasetId = outputUrl ? outputUrl.split('/').pop() : null;
+              const datasetId = datasetIdFromRefUrl(outputUrl);
               const bg = (datasetId && datasetColorById?.get(datasetId)) || null;
               const datasetPath = `${encodeSeg(process.name)}.${selectedVersion}.${encodeSeg(name)}`;
               return (
