@@ -5,7 +5,7 @@
 // - in a process-level `diff` list (`apply_manual_edits`), one URL per save, replayed in
 //   order. Each of those diffs holds only the edits of its own round.
 import { resolveDatasetPath } from './processRef';
-import { datasetIdFromRefUrl } from './datasetUrl';
+import { datasetIdFromRefUrl, datasetIdFromFileUrl } from './datasetUrl';
 
 // What a plot's edits belong to. Edits are stored under the plot layer's dataset
 // path — "current.<dataset>", "<process>.<version>.<dataset>", or a graph walk such
@@ -429,12 +429,18 @@ async function partApplyIdxForEdits(datasetObj, editedGlobals) {
 // The previous edit dataset's parts, for chaining: { [slug]: { url, diff } } where `url` is
 // that line's prior diff part URL and `diff` its LOCAL-keyed content (for an unchanged check
 // so the prior URL can be carried forward — link). Empty when there is no previous edit.
-async function loadPrevEditParts(prevInfoUrl, XYZ) {
+async function loadPrevEditParts(prevInfoUrl, projectId, getDataset, XYZ) {
   if (!prevInfoUrl) return {};
-  const res = await fetch(prevInfoUrl);
-  if (!res.ok) return {};
-  const info = await res.json();
-  const parts = info?.parts || {};
+  // Resolve via the metadata endpoint (to_dict) rather than fetching the raw info.json:
+  // the on-disk manifest holds storage-form (s3://) URLs the browser can't fetch (see
+  // docs/bugs/stored-manifests-leak-blob-storage-urls.md). Reading them raw here used to
+  // throw into the catch below, leaving every prior line's diff `{}`, so no line ever
+  // compared equal and reuse (link, don't copy) was silently defeated.
+  const diffId = datasetIdFromFileUrl(prevInfoUrl);
+  if (!diffId) return {};
+  let diffMeta;
+  try { diffMeta = await getDataset(diffId, projectId); } catch { return {}; }
+  const parts = diffMeta?.parts?.parts || {};
   const out = {};
   for (const [slug, meta] of Object.entries(parts)) {
     const url = meta?.files?.[XYZ_DIFF_MEDIA_TYPE];
@@ -450,7 +456,7 @@ async function loadPrevEditParts(prevInfoUrl, XYZ) {
 // info.json URL to set as the step's `diff` — or null when the edit is empty (revert to a
 // pure save point). Reuses unchanged lines' prior part URLs (link), uploads changed/new
 // lines, omits reverted ones; chains off the previous edit dataset.
-export async function buildPerLineEditDataset({ editedVer, datasetName, datasetDiff, prevInfoUrl, projectId, loadDataset, XYZ, uploadFile, createDataset }) {
+export async function buildPerLineEditDataset({ editedVer, datasetName, datasetDiff, prevInfoUrl, projectId, loadDataset, getDataset, XYZ, uploadFile, createDataset }) {
   const outUrl = editedVer.outputs?.[datasetName];
   const datasetId = datasetIdFromRefUrl(outUrl);
   if (!datasetId) throw new Error(`could not resolve the dataset id of "${datasetName}"`);
@@ -477,7 +483,7 @@ export async function buildPerLineEditDataset({ editedVer, datasetName, datasetD
     if (Object.keys(bySlug).length === 0) return null;
   }
 
-  const prev = await loadPrevEditParts(prevInfoUrl, XYZ);
+  const prev = await loadPrevEditParts(prevInfoUrl, projectId, getDataset, XYZ);
 
   const partsOut = {};
   for (const [slug, lineDiff] of Object.entries(bySlug)) {
@@ -514,11 +520,16 @@ export async function buildPerLineEditDataset({ editedVer, datasetName, datasetD
 // each part's LOCAL-keyed diff is remapped to global via the edited dataset's part apply_idx
 // (the inverse of the save partition). A line-less survey's single `root` part has no part
 // apply_idx, so its local rows stay as-is (global == local).
-export async function loadPerLineEdit({ infoUrl, editedVer, datasetName, projectId, loadDataset, XYZ }) {
-  const res = await fetch(infoUrl);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${infoUrl}`);
-  const info = await res.json();
-  const parts = info?.parts || {};
+export async function loadPerLineEdit({ infoUrl, editedVer, datasetName, projectId, loadDataset, getDataset, XYZ }) {
+  // Resolve the diff dataset through the metadata endpoint (to_dict), NOT by fetching the
+  // raw info.json: the on-disk manifest stores storage-form (s3://) part URLs that the
+  // browser cannot fetch (and that must never reach a client at all — see
+  // docs/bugs/stored-manifests-leak-blob-storage-urls.md). to_dict is the one path that
+  // translates them to /files/ HTTP URLs.
+  const diffId = datasetIdFromFileUrl(infoUrl);
+  if (!diffId) throw new Error(`could not resolve the diff dataset id from ${infoUrl}`);
+  const diffMeta = await getDataset(diffId, projectId);
+  const parts = diffMeta?.parts?.parts || {};
   const slugs = Object.keys(parts);
   if (slugs.length === 0) return {};
 

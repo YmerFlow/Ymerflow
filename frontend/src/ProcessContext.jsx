@@ -6,7 +6,7 @@ import { loadDataset, DatasetCollectionAdapter } from './datamodel/dataset';
 import XYZ from './datamodel/libaarhusxyz';
 import { acceptsEdits, buildDiffColumns, buildPerLineEditDataset, diffFromColumns, editedVersionRequest, inUseDiffReducer, loadPerLineEdit, resolveEditTarget, saveIntermediateStep, savePointDiffForm } from './datamodel/inUseDiffs';
 import { useWebSocket } from './hooks/useWebSocket';
-import { WS_API, createDataset, uploadFile } from './datamodel/api';
+import { WS_API, createDataset, uploadFile, getDataset } from './datamodel/api';
 import { recordNavView } from './datamodel/navTracking';
 import { MessageContext } from './MessageContext';
 
@@ -325,7 +325,7 @@ export function ProcessProvider({ children }) {
         diff = form === 'dataset'
           ? await loadPerLineEdit({
               infoUrl: point.args.diff, editedVer: target.versionObj,
-              datasetName: target.datasetName, projectId: currentProject, loadDataset, XYZ })
+              datasetName: target.datasetName, projectId: currentProject, loadDataset, getDataset, XYZ })
           : diffFromColumns(await XYZ.fromURL(point.args.diff));
       } catch (e) {
         if (stale()) return;
@@ -412,7 +412,7 @@ export function ProcessProvider({ children }) {
         try {
           diffUrl = await buildPerLineEditDataset({
             editedVer, datasetName, datasetDiff, prevInfoUrl: point.args.diff || null,
-            projectId: currentProject, loadDataset, XYZ, uploadFile, createDataset });
+            projectId: currentProject, loadDataset, getDataset, XYZ, uploadFile, createDataset });
         } catch (e) {
           notSaved(datasetPath, `the edit dataset could not be built (${e.message})`);
           continue;
