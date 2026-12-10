@@ -403,8 +403,14 @@ export function datasetDiffEqual(a, b) {
 const ROOT_PART = 'root';
 
 export function datasetIdFromUrl(url) {
-  const m = url && url.match(/\/datasets\/([^/]+)\//);
-  return m ? m[1] : null;
+  if (!url) return null;
+  // New format: /files/.../datasets/{id}/...  — old format: /projects/{pid}/dataset/{id}
+  // (both in use; mirror the dual-format handling in api.js getProcessOutputs).
+  if (url.includes('/datasets/')) {
+    const m = url.match(/\/datasets\/([^/]+)\//);
+    return m ? m[1] : null;
+  }
+  return url.split('/').pop() || null;
 }
 
 // Each part's apply_idx (the global sounding indices of its soundings, in part order) for
