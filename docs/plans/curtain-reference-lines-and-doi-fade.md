@@ -2,7 +2,7 @@
 
 **State:** decided 2026-12-03
 **Labels:** enhancement, frontend
-**Tracking:** ticket to come
+**Tracking:** Part of YmerFlow/ymerflow-business#207
 
 ## Motivation
 
