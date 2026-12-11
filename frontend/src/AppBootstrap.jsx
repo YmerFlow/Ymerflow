@@ -2,9 +2,7 @@ import { useContext, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ProcessContext, buildUrlPath } from './ProcessContext';
 import { useWorkspace, useWorkspaces, usePublicWorkspaces } from './datamodel/useQueries';
-
-// Latest version number of a workspace (or null if it has none).
-const latestVersion = (ws) => ws?.versions?.[ws.versions.length - 1]?.version ?? null;
+import { landingWorkspace } from './landingWorkspace';
 
 // On landing at /app (or any URL missing a /w/ segment) while signed in, write a workspace —
 // and, when the user has projects, a project — into the URL in a single atomic navigation, so
@@ -15,7 +13,10 @@ const latestVersion = (ws) => ws?.versions?.[ws.versions.length - 1]?.version ??
 //   • user has no projects → first public/superpublic workspace (`default`)
 //     → /app/w/<ws>/wv/<v>
 //
-// Renders null — a behaviour-only sibling of <AutoCreateProjectDialog /> / <AutoOpenProcessEditor />.
+// The choice itself is landingWorkspace(), which setCurrentProject also uses when a project
+// switch cannot keep the open workspace.
+//
+// Renders null — a behavior-only sibling of <AutoCreateProjectDialog /> / <AutoOpenProcessEditor />.
 function AppBootstrap() {
   const { projects, projectsLoading, currentProject, selectedEnvironment } = useContext(ProcessContext);
   const navigate = useNavigate();
@@ -39,21 +40,13 @@ function AppBootstrap() {
     if (projectsLoading) return;       // wait for the project list
     if (navigatedRef.current) return;
 
-    if (targetProjectId) {
-      if (pwLoading) return;           // wait for that project's workspaces before choosing
-      const ws = projectWorkspaces[0] ?? defaultWorkspace;
-      if (!ws) return;                 // default not loaded yet — wait, don't guess
-      navigatedRef.current = true;
-      navigate(buildUrlPath(ws.id, latestVersion(ws), targetProjectId, null, null, null, null));
-      // → /app/w/<ws>/wv/<v>/p/<project>   (single atomic navigation)
-    } else {
-      if (pubLoading) return;          // wait for the public list
-      const ws = (publicWorkspaces.find(w => w.superpublic) ?? publicWorkspaces[0]) ?? defaultWorkspace;
-      if (!ws) return;
-      navigatedRef.current = true;
-      navigate(buildUrlPath(ws.id, latestVersion(ws), null, null, null, null, null));
-      // → /app/w/<ws>/wv/<v>   (no project)
-    }
+    // Wait for the list the choice is made from: that project's workspaces, or the public ones.
+    if (targetProjectId ? pwLoading : pubLoading) return;
+    const ws = landingWorkspace(targetProjectId, { projectWorkspaces, publicWorkspaces, defaultWorkspace });
+    if (!ws) return;                   // default not loaded yet — wait, don't guess
+    navigatedRef.current = true;
+    navigate(buildUrlPath(ws.id, ws.version, targetProjectId, null, null, null, null));
+    // → /app/w/<ws>/wv/<v>/p/<project>, or /app/w/<ws>/wv/<v> with no project (single atomic navigation)
   }, [
     location.pathname, selectedEnvironment, projectsLoading, targetProjectId,
     pwLoading, projectWorkspaces, defaultWorkspace,

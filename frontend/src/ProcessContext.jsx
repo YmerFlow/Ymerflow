@@ -1,7 +1,8 @@
 import React, { createContext, useCallback, useMemo, useState, useEffect, useContext, useReducer, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { useProcesses, useEnvironments, useProcessOutputDatasets, useProjects, useCreateProcess, useWorkspace, fetchEnvironmentProcessTypes, markProcessesFullReload } from "./datamodel/useQueries";
+import { useProcesses, useEnvironments, useProcessOutputDatasets, useProjects, useCreateProcess, useWorkspace, fetchEnvironmentProcessTypes, fetchWorkspaces, fetchPublicWorkspaces, fetchWorkspace, markProcessesFullReload } from "./datamodel/useQueries";
+import { landingWorkspace } from './landingWorkspace';
 import { loadDataset, DatasetCollectionAdapter } from './datamodel/dataset';
 import XYZ from './datamodel/libaarhusxyz';
 import { acceptsEdits, buildDiffColumns, diffFromColumns, editedVersionRequest, inUseDiffReducer, resolveEditTarget, saveIntermediateStep } from './datamodel/inUseDiffs';
@@ -117,7 +118,7 @@ export function ProcessProvider({ children }) {
         project,
         process,
         version,
-        part: part === "all" ? null : part,  // normalise to match the URL builder (Decision 5)
+        part: part === "all" ? null : part,  // normalize to match the URL builder (Decision 5)
         sounding,
       });
     }, 700);
@@ -204,16 +205,29 @@ export function ProcessProvider({ children }) {
     navigate(path);
   }, [navigate, currentProject, activeProcess, currentPart, currentSounding]);
 
-  const setCurrentProject = useCallback((project) => {
+  const setCurrentProject = useCallback(async (project) => {
     // A public workspace's identity is independent of "current project", so it stays open
-    // across a switch. A private workspace has no meaning outside its owning project, so it's
-    // dropped rather than left stranded pointing at a project that doesn't have it.
-    const [carryWorkspace, carryWorkspaceVersion] = currentWorkspace?.is_public
-      ? [selectedEnvironment, selectedEnvironmentVersion]
-      : [null, null];
-    const path = buildUrlPath(carryWorkspace, carryWorkspaceVersion, project, null, null, null, null);
-    navigate(path);
-  }, [navigate, selectedEnvironment, selectedEnvironmentVersion, currentWorkspace]);
+    // across a switch.
+    if (currentWorkspace?.is_public) {
+      navigate(buildUrlPath(selectedEnvironment, selectedEnvironmentVersion, project, null, null, null, null));
+      return;
+    }
+    // A private workspace has no meaning outside its owning project, so the new project opens
+    // in the workspace AppBootstrap would land it in (its first, else `default`). Dropping the
+    // workspace instead would drop the project too, since buildUrlPath only writes /p/ after /w/,
+    // and AppBootstrap navigates only once per page load, so nothing would recover the bare /app.
+    try {
+      const [projectWorkspaces, publicWorkspaces, defaultWorkspace] = await Promise.all([
+        project ? fetchWorkspaces(queryClient, project) : [],
+        project ? [] : fetchPublicWorkspaces(queryClient),
+        fetchWorkspace(queryClient, 'default'),
+      ]);
+      const ws = landingWorkspace(project, { projectWorkspaces, publicWorkspaces, defaultWorkspace });
+      navigate(buildUrlPath(ws.id, ws.version, project, null, null, null, null));
+    } catch (error) {
+      addMessage({ level: 'danger', message: `Failed to open the project's workspace: ${error.message}` });
+    }
+  }, [navigate, selectedEnvironment, selectedEnvironmentVersion, currentWorkspace, queryClient, addMessage]);
 
   const setActiveProcess = useCallback((process) => {
     const path = buildUrlPath(selectedEnvironment, selectedEnvironmentVersion, currentProject, process?.processId, process?.version, null, null);
