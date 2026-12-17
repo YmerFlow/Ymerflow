@@ -1,0 +1,40 @@
+name,start,end
+make_thicknesses,0.0672741,0.147061
+make_misfit,0.147114,2.91391
+make_startmodel,3.15718,3.18477
+make_regularization,2.91399,3.18484
+make_startmodel,3.18522,3.21147
+time_transform,3.23979,5.54584
+coefficients,5.54587,5.6192
+forward,3.23973,7.35819
+jacobian,7.35853,13.1443
+beta estimate,3.21147,13.1858
+forward,13.2226,14.9516
+coefficients,15.0159,15.0863
+forward,15.0145,16.8356
+coefficients,16.8662,16.945
+forward,16.8655,18.7048
+coefficients,18.7319,18.8039
+forward,18.7311,20.532
+iteration 1,13.1858,20.533
+jacobian,20.5597,26.0033
+coefficients,26.0766,26.1551
+forward,26.075,27.9861
+coefficients,28.0154,28.1125
+forward,28.0146,29.8913
+iteration 2,20.533,29.8923
+jacobian,29.9207,35.553
+coefficients,35.6589,35.7327
+forward,35.6576,37.5613
+iteration 3,29.8923,37.5624
+jacobian,37.5894,43.3562
+coefficients,43.4281,43.506
+forward,43.4267,45.4255
+iteration 4,37.5624,45.4273
+jacobian,45.455,51.2734
+coefficients,51.3846,51.4576
+forward,51.3832,53.2986
+iteration 5,45.4273,53.2996
+jacobian,53.3895,59.2155
+outputs,53.3165,59.888
+invert(),0.0262191,59.8887
