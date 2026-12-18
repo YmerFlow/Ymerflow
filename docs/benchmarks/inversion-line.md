@@ -37,7 +37,7 @@ Because almost all of the work is in the pool, the run scales well with the numb
 
 *Figure 3. Median wall time (left) and speed-up over one worker on the same machine (right) against the number of workers in the pool, on both machines. The dashed line is a speed-up equal to the number of workers.*
 
-*Table 1. Every run on the M4 Max. Times in seconds; "pool" is the share of the wall time spent in the worker pool.*
+*Table 1. Every run on the M4 Max. Times in seconds; "pool" is the share of the wall time spent in the worker pool. Cores busy reads somewhat low, since the monitor misses the CPU a pool worker uses after its last sample, and simpeg starts new workers for every pool call.*
 
 | workers | wall time | per iteration | pool | forward | Jacobian | coefficients | time transform | rest | peak memory [GiB] | cores busy |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
