@@ -25,7 +25,7 @@ One run, with 12 workers in the simulation pool:
 benchmark-env/bin/python -u benchmarks/inversion_line/run.py --n-cpu 12
 ```
 
-The first run downloads four files (about 2 MB) from the [ymerflow-demo-data](https://github.com/YmerFlow/ymerflow-demo-data) release `line-v0.1.0` into `benchmarks/inversion_line/data/`. A run takes a few minutes and under 2 GB of memory. Its records go to `benchmarks/inversion_line/results/<cpu>/simpeg_<workers>w_<date and time>/`.
+The first run downloads four files (about 2 MB) from the [ymerflow-demo-data](https://github.com/YmerFlow/ymerflow-demo-data) release `line-v0.1.0` into `benchmarks/inversion_line/data/`. A run takes a few minutes. Its memory grows with the number of workers, from under 1 GB with one worker to about 8 GB with 22 under Linux. Its records go to `benchmarks/inversion_line/results/<cpu>/simpeg_<workers>w_<date and time>/`.
 
 The whole set for one machine (three runs at the headline worker count, then a sweep) takes about an hour:
 
@@ -38,6 +38,13 @@ Figures and the table of numbers from one machine's runs:
 ```bash
 cd benchmarks/inversion_line
 ../../benchmark-env/bin/python plot.py results/apple-m4-max --headline 12 --label m4max --figures ../../docs/benchmarks/figures
+```
+
+With a second machine's results copied into `results/`, run `plot.py` on its folder first, then add it to the first machine's with `--compare`. Both machines then go on one scaling figure, `scaling.png`:
+
+```bash
+../../benchmark-env/bin/python plot.py results/intel-core-ultra-7-155h --headline 6 --label core-ultra-7 --figures <scratch folder>
+../../benchmark-env/bin/python plot.py results/apple-m4-max --headline 12 --label m4max --figures ../../docs/benchmarks/figures --compare results/intel-core-ultra-7-155h
 ```
 
 For a laptop, plug it in and switch power saving off before running; the runs record whether the machine was on mains power. Close what else is running: the monitor records CPU use per core for the whole machine, and so does the clock.
