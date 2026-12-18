@@ -117,6 +117,13 @@ def summarize(run):
         peak_memory_workers_gib=float(window.memory_rss_children.max()),
         peak_memory_job_gib=float(window.memory_rss_job.max()),
         mean_cores_busy=float(window.cpu_cores_busy.mean()),
+        # Cores' worth of CPU the rest of the machine used meanwhile: everything the per-core
+        # samples saw, less the inversion and its workers. It also holds the work a pool
+        # worker did after its last sample (the monitor cannot see a worker that has already
+        # exited), so it reads above zero even on an idle machine and grows with the number of
+        # workers; compare it between runs with the same number of workers.
+        background_cores=float((window.filter(like="machine_core").sum(axis=1) / 100
+                                - window.cpu_cores_busy).mean()),
     )
     for kind, seconds in split.items():
         s[f"{kind}_s"] = seconds

@@ -8,19 +8,19 @@ This is the baseline of a three-way comparison: simpeg's own forward (this page)
 
 | forward | machine | workers | wall time | iterations | per iteration | in the pool | peak memory | misfit / target |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| simpeg | Apple M4 Max laptop, 16 cores | 12 | 66 s | 5 | 8.9 s | 89% | 2.3 GiB | 0.80 |
+| simpeg | Apple M4 Max laptop, 16 cores | 12 | 65 s | 5 | 8.7 s | 90% | 2.4 GiB | 0.80 |
 
-The run inverts all 531 soundings of the line and stops when the data misfit falls below its target, after 5 Gauss-Newton iterations. The wall time is the median of three runs, which agreed within 0.6 s (65.4-66.0 s). "In the pool" is the share of the time spent in simpeg's pool of worker processes, which compute the forward responses, the Jacobian and the forward coefficients sounding by sounding. Peak memory is the inversion process and its workers together.
+The run inverts all 531 soundings of the line and stops when the data misfit falls below its target, after 5 Gauss-Newton iterations. The wall time is the median of three runs, which were within 2.5 s of each other (62.9-65.4 s). "In the pool" is the share of the time spent in simpeg's pool of worker processes, which compute the forward responses, the Jacobian and the forward coefficients sounding by sounding. Peak memory is the inversion process and its workers together.
 
 ## Where the time goes
 
-Figure 1 follows one run from start to end. Most of the time all 12 workers are busy: the Jacobian builds (59% of the run) and the forward computations (30%) are the two large blocks, and each Jacobian build costs about three times a forward. The single-core parts are short: the setup before the first iteration, the time-transform matrices (2.3 s, built once on one core before the first forward), the optimizer between pool calls, and the outputs at the end, which include one more Jacobian for the depth of investigation (6.5 s of the 7.3 s of outputs).
+Figure 1 follows one run from start to end. Most of the time all 12 workers are busy: the Jacobian builds (59% of the run) and the forward computations (30%) are the two large blocks, and each Jacobian build costs about three times a forward. The single-core parts are short: the setup before the first iteration, the time-transform matrices (2.2 s, built once on one core before the first forward), the optimizer between pool calls, and the outputs at the end, which include one more Jacobian for the depth of investigation (6.5 s of the 7.3 s of outputs).
 
 ![Timeline of one run](figures/timeline_m4max.png)
 
 *Figure 1. One run with 12 workers on the M4 Max, against time since the start. From the top: how busy each CPU core of the machine was; cores' worth of CPU used by the inversion and its workers, against the 12 workers; memory of the inversion process and of its workers (the workers' line counts shared pages once per worker, so it reads high); what the run was doing (setup and outputs, the forward-coefficient builds, the time-transform matrices, Jacobian builds and forward computations); and the data misfit against its target at the end of each iteration. Thin vertical lines mark the iterations' ends.*
 
-Figure 2 splits each iteration by the same kinds of work. From the third iteration on, an iteration is one Jacobian build (6.6 s) and one forward (2.0 s). The first two iterations carry extra forwards for their line-search steps, and the first iteration reuses the Jacobian built for the starting beta estimate, which is why it has none of its own.
+Figure 2 splits each iteration by the same kinds of work. From the third iteration on, an iteration is one Jacobian build (6.5 s) and one forward (2.0 s). The first two iterations carry extra forwards for their line-search steps, and the first iteration reuses the Jacobian built for the starting beta estimate, which is why it has none of its own.
 
 ![Each iteration's time, split by kind of work](figures/iterations_m4max.png)
 
@@ -28,7 +28,7 @@ Figure 2 splits each iteration by the same kinds of work. From the third iterati
 
 ## Scaling with workers
 
-Because almost all of the work is in the pool, the run scales well with the number of workers up to the machine's 12 performance cores (Figure 3, Table 1). From one worker to 12 the wall time drops from 577 s to 66 s, a speed-up of 8.8. The four efficiency cores add little: 16 workers take 60 s. Measured memory grows with the number of workers, from 0.7 GiB with one worker to 3.0 GiB with 16; part of that growth is pages the workers share with the inversion process, which the measurement counts once per worker.
+Because almost all of the work is in the pool, the run scales well with the number of workers up to the machine's 12 performance cores (Figure 3, Table 1). From one worker to 12 the wall time drops from 565 s to 65 s, a speed-up of 8.7. The four efficiency cores add little: 16 workers take 59 s. Measured memory grows with the number of workers, from 0.7 GiB with one worker to 3.0 GiB with 16; part of that growth is pages the workers share with the inversion process, which the measurement counts once per worker.
 
 ![Wall time and speed-up against the number of workers](figures/scaling_m4max.png)
 
@@ -38,14 +38,14 @@ Because almost all of the work is in the pool, the run scales well with the numb
 
 | workers | wall time | per iteration | pool | forward | Jacobian | coefficients | time transform | rest | peak memory [GiB] | cores busy |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 577 | 81 | 99% | 195 | 372 | 2.6 | 2.3 | 4.8 | 0.66 | 1.0 |
-| 2 | 297 | 42 | 98% | 99 | 190 | 1.4 | 2.2 | 4.6 | 0.76 | 2.0 |
-| 4 | 157 | 22 | 96% | 51 | 98 | 0.9 | 2.2 | 4.6 | 1.1 | 3.7 |
-| 8 | 87 | 12 | 92% | 27 | 53 | 0.7 | 2.3 | 4.7 | 1.7 | 6.9 |
-| 12 | 65.4 | 8.6 | 90% | 19.7 | 38.1 | 0.7 | 2.2 | 4.7 | 2.3 | 9.3 |
-| 12 | 65.7 | 8.9 | 89% | 19.5 | 38.6 | 0.6 | 2.3 | 4.7 | 2.3 | 9.2 |
-| 12 | 66.0 | 8.9 | 90% | 19.8 | 38.6 | 0.7 | 2.3 | 4.6 | 2.3 | 9.3 |
-| 16 | 60 | 7.9 | 88% | 17.9 | 34.3 | 0.7 | 2.3 | 4.7 | 3.0 | 11.4 |
+| 1 | 565 | 80 | 99% | 190 | 366 | 2.5 | 2.2 | 4.4 | 0.66 | 1.0 |
+| 2 | 294 | 41.5 | 98% | 98 | 189 | 1.4 | 2.2 | 4.4 | 0.77 | 2.0 |
+| 4 | 156 | 21.5 | 96% | 50.7 | 97.5 | 0.8 | 2.2 | 4.4 | 1.1 | 3.7 |
+| 8 | 85.2 | 11.5 | 92% | 26.5 | 51.3 | 0.6 | 2.2 | 4.5 | 1.7 | 6.8 |
+| 12 | 62.9 | 8.4 | 90% | 19.0 | 36.9 | 0.6 | 2.1 | 4.3 | 2.3 | 9.4 |
+| 12 | 64.8 | 8.7 | 90% | 19.3 | 38.1 | 0.6 | 2.2 | 4.5 | 2.4 | 9.4 |
+| 12 | 65.4 | 8.8 | 90% | 19.6 | 38.5 | 0.6 | 2.2 | 4.5 | 2.3 | 9.2 |
+| 16 | 58.8 | 7.9 | 89% | 17.5 | 34.1 | 0.6 | 2.2 | 4.5 | 3.0 | 11.8 |
 
 The single-core parts (time transform and rest, about 7 s) do not shrink with more workers, so they set the floor: with 12 workers they are already about a tenth of the run.
 
@@ -104,7 +104,9 @@ The pool forks its workers, as Python's default does on Linux before Python 3.14
 
 | machine | CPU | memory | operating system |
 |---|---|---|---|
-| Apple M4 Max laptop | 16 cores: 12 performance, 4 efficiency | 64 GB | macOS, on mains power, power saving off |
+| Apple M4 Max laptop | 16 cores: 12 performance, 4 efficiency | 64 GB | macOS, on mains power, power saving off, other programs closed |
+
+The runs on this page were made on 18 December 2026, one after another with a minute's pause between them.
 
 ## What differs from a platform job
 
