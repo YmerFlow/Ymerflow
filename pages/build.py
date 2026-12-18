@@ -29,9 +29,32 @@ UNPUBLISHED = (
 )
 
 
+# Image files under docs/ that are copied to the site next to the pages that show them
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".svg", ".gif")
+
+
 def is_published(rel: Path) -> bool:
     posix = rel.as_posix()
     return not any(posix == entry or posix.startswith(entry + "/") for entry in UNPUBLISHED)
+
+
+def copy_doc_images(docs_dir: Path, out_dir: Path) -> list[Path]:
+    """Copy the image files of published docs folders to the site, at the same relative path.
+
+    A page's relative image links (``figures/timeline.png``) then work on the site as they do
+    on GitHub. Images under unpublished paths (plans, bug notes) are left out.
+
+    Returns the relative paths copied.
+    """
+    copied = []
+    for src in sorted(docs_dir.rglob("*")):
+        rel = src.relative_to(docs_dir)
+        if src.suffix.lower() in IMAGE_SUFFIXES and is_published(rel):
+            dest = out_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, dest)
+            copied.append(rel)
+    return copied
 
 
 def get_title(md_file: Path) -> str:
@@ -177,6 +200,9 @@ def main() -> None:
     screenshots_dir = REPO_ROOT / "screenshots"
     if screenshots_dir.exists():
         shutil.copytree(screenshots_dir, OUT_DIR / "screenshots")
+
+    # Images beside published docs pages, e.g. a benchmark page's figures
+    copy_doc_images(REPO_ROOT / "docs", OUT_DIR / "docs")
 
     # Set up markdown converter
     md_converter = markdown.Markdown(

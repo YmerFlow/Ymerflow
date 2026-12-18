@@ -97,7 +97,7 @@ Decided: a. The run records Python, numpy, scipy and torch versions, the simpeg,
 | b | the settings production line runs on other surveys use (fast coefficients, misfit-driven beta, other layering and length scales) | closer to some real jobs, but those are one survey's modelling choices; layering in particular is decided per survey and has no business being a benchmark default |
 | c | the table in the demo data's Tutorials 1 and 2 | written against an earlier system ("Dual moment TEM") and image; some names and values don't carry over to c56da9e (`alpha_r` is 1 there and 25 here) |
 
-Decided: a. Within it, `simulation__fast_coefficients` stays at its default (off). It changes only the time of the coefficient build, which the timeline shows as its own span, and a production run that turns it on can read that span off the page. The full parameter list, each with its source, goes on the page.
+Decided: a. (Implementation note: the Measured TEM system at c56da9e has no gate-filter parameters; the GEX's initial gates are switched off through the in-use flags by the *Apply gex* step of question 5, which leaves the same gates in use.) Within it, `simulation__fast_coefficients` stays at its default (off). It changes only the time of the coefficient build, which the timeline shows as its own span, and a production run that turns it on can read that span off the page. The full parameter list, each with its source, goes on the page.
 
 ### 5. Data preparation
 

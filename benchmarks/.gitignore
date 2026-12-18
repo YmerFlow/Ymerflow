@@ -1,0 +1,6 @@
+# Release data the harness downloads
+inversion_line/data/
+# Quick checks are not results
+inversion_line/results/_quick/
+# Inverted models: plot.py draws the model figure from them, but they stay local
+model_l2.npz
