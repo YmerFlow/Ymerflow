@@ -9,8 +9,9 @@ This is the baseline of a three-way comparison: simpeg's own forward (this page)
 | forward | machine | workers | wall time | iterations | per iteration | in the pool | peak memory | misfit / target |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | simpeg | Apple M4 Max laptop, 16 cores | 12 | 65 s | 5 | 8.7 s | 90% | 2.4 GiB | 0.80 |
+| simpeg | Intel Core Ultra 7 155H laptop, 22 threads | 6 | 165 s | 5 | 22.3 s | 88% | 2.5 GiB | 0.80 |
 
-The run inverts all 531 soundings of the line and stops when the data misfit falls below its target, after 5 Gauss-Newton iterations. The wall time is the median of three runs, which were within 2.5 s of each other (62.9-65.4 s). "In the pool" is the share of the time spent in simpeg's pool of worker processes, which compute the forward responses, the Jacobian and the forward coefficients sounding by sounding. Peak memory is the inversion process and its workers together.
+The run inverts all 531 soundings of the line and stops when the data misfit falls below its target, after 5 Gauss-Newton iterations, on both machines. Each machine's headline runs use as many workers as it has performance cores, 12 on the M4 Max and 6 on the Core Ultra 7. The wall time is the median of three runs, which were within 2.5 s of each other on both machines (62.9-65.4 s and 164.5-166.7 s). "In the pool" is the share of the time spent in simpeg's pool of worker processes, which compute the forward responses, the Jacobian and the forward coefficients sounding by sounding. Peak memory is the inversion process and its workers together.
 
 ## Where the time goes
 
@@ -26,15 +27,17 @@ Figure 2 splits each iteration by the same kinds of work. From the third iterati
 
 *Figure 2. Each Gauss-Newton iteration's time on the M4 Max with 12 workers, stacked by kind of work. "+n" above a bar is the number of line-search steps, each of which costs one more forward computation.*
 
+The Core Ultra 7 splits its time the same way: with its 6 workers, the Jacobian builds take 59% of the run and the forward computations 28% (Table 2).
+
 ## Scaling with workers
 
-Because almost all of the work is in the pool, the run scales well with the number of workers up to the machine's 12 performance cores (Figure 3, Table 1). From one worker to 12 the wall time drops from 565 s to 65 s, a speed-up of 8.7. The four efficiency cores add little: 16 workers take 59 s. Measured memory grows with the number of workers, from 0.7 GiB with one worker to 3.0 GiB with 16; part of that growth is pages the workers share with the inversion process, which the measurement counts once per worker.
+Because almost all of the work is in the pool, the run scales well with the number of workers up to each machine's performance cores (Figure 3, Tables 1 and 2). On the M4 Max, from one worker to 12 the wall time drops from 565 s to 65 s, a speed-up of 8.7. Its four efficiency cores add little: 16 workers take 59 s. On the Core Ultra 7, one worker takes 750 s, a third longer than on the M4 Max, and its 6 performance cores bring that down to 165 s, a speed-up of 4.5. Its second threads and efficiency cores cut that by another third: 22 workers take 109 s, a speed-up of 6.9. Measured memory grows with the number of workers, from 0.7 GiB with one worker to 3.0 GiB with 16 on the M4 Max, and from 0.8 GiB to 7.9 GiB with 22 on the Core Ultra 7. Part of that growth is pages the workers share with the inversion process, which the measurement counts once per worker.
 
-![Wall time and speed-up against the number of workers](figures/scaling_m4max.png)
+![Wall time and speed-up against the number of workers](figures/scaling.png)
 
-*Figure 3. Median wall time (left) and speed-up over one worker (right) against the number of workers in the pool, on the M4 Max. The dashed line is a speed-up equal to the number of workers.*
+*Figure 3. Median wall time (left) and speed-up over one worker on the same machine (right) against the number of workers in the pool, on both machines. The dashed line is a speed-up equal to the number of workers.*
 
-*Table 1. Every run on the M4 Max. Times in seconds; "pool" is the share of the wall time spent in the worker pool.*
+*Table 1. Every run on the M4 Max. Times in seconds; "pool" is the share of the wall time spent in the worker pool. Cores busy reads somewhat low, since the monitor misses the CPU a pool worker uses after its last sample, and simpeg starts new workers for every pool call.*
 
 | workers | wall time | per iteration | pool | forward | Jacobian | coefficients | time transform | rest | peak memory [GiB] | cores busy |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -47,11 +50,26 @@ Because almost all of the work is in the pool, the run scales well with the numb
 | 12 | 65.4 | 8.8 | 90% | 19.6 | 38.5 | 0.6 | 2.2 | 4.5 | 2.3 | 9.2 |
 | 16 | 58.8 | 7.9 | 89% | 17.5 | 34.1 | 0.6 | 2.2 | 4.5 | 3.0 | 11.8 |
 
-The single-core parts (time transform and rest, about 7 s) do not shrink with more workers, so they set the floor: with 12 workers they are already about a tenth of the run.
+*Table 2. Every run on the Core Ultra 7, with the same columns as Table 1 except cores busy. Under WSL2 the monitor sometimes counts the workers' CPU twice, so its cores-busy readings there are too high and are left out.*
+
+| workers | wall time | per iteration | pool | forward | Jacobian | coefficients | time transform | rest | peak memory [GiB] |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 750 | 106 | 98% | 242 | 482 | 7.5 | 6.0 | 12.3 | 0.84 |
+| 2 | 409 | 57.5 | 96% | 126 | 262 | 3.6 | 5.9 | 10.7 | 1.2 |
+| 4 | 226 | 31.5 | 93% | 70.8 | 137 | 1.8 | 6.0 | 10.7 | 1.8 |
+| 6 | 164.5 | 22.2 | 90% | 46.5 | 100 | 1.6 | 6.0 | 10.5 | 2.5 |
+| 6 | 165.0 | 22.3 | 88% | 46.7 | 97.3 | 1.5 | 6.0 | 13.5 | 2.5 |
+| 6 | 166.7 | 22.6 | 89% | 49.6 | 97.1 | 1.5 | 6.1 | 12.3 | 2.5 |
+| 8 | 147 | 19.0 | 88% | 43.4 | 84.0 | 1.4 | 6.1 | 12.0 | 3.1 |
+| 12 | 129 | 16.6 | 86% | 37.9 | 71.8 | 1.5 | 6.1 | 11.9 | 4.6 |
+| 16 | 116 | 16.2 | 86% | 33.6 | 64.0 | 1.6 | 6.0 | 10.8 | 5.9 |
+| 22 | 109 | 13.4 | 85% | 29.6 | 60.3 | 1.9 | 6.0 | 10.7 | 7.9 |
+
+The single-core parts (time transform and rest) do not shrink with more workers, so they set the floor. On the M4 Max they take about 7 s, already about a tenth of the run with 12 workers. On the Core Ultra 7 they take about 18 s, 2.7 times as long as on the M4 Max, while its pool work takes only 1.3 times as long, so with 22 workers they are a sixth of the run. We have not looked into why the single-core gap is the wider one.
 
 ## The model
 
-The benchmark is only useful if the inversion it times gives a sensible answer, so Figure 4 sets the model beside the published model of the same soundings, a spatially constrained inversion of the whole survey made with Aarhus Workbench. The run fits the data to 0.80 of its target misfit (RMS misfit 0.89). Above both models' depths of investigation (DOI), the two agree closely: the median ratio of our resistivity to the published one is 1.05, and half of the model cells are within a factor of 1.14. Below the DOI the data no longer decide the model, and the two inversions fill that part differently: ours stays near its 100 ohm.m starting model, while the published model turns conductive. The median upper DOI is 127 m for this run and 149 m for the published model.
+The benchmark is only useful if the inversion it times gives a sensible answer, so Figure 4 sets the model beside the published model of the same soundings, a spatially constrained inversion of the whole survey made with Aarhus Workbench. The run fits the data to 0.80 of its target misfit (RMS misfit 0.89). Above both models' depths of investigation (DOI), the two agree closely: the median ratio of our resistivity to the published one is 1.05, and half of the model cells are within a factor of 1.14. Below the DOI the data no longer decide the model, and the two inversions fill that part differently: ours stays near its 100 ohm.m starting model, while the published model turns conductive. The median upper DOI is 127 m for this run and 149 m for the published model. The Core Ultra 7's runs reach the same model: no resistivity differs from the M4 Max's by more than 4 parts in a billion.
 
 ![The inverted model beside the published model](figures/model_m4max.png)
 
@@ -96,21 +114,23 @@ The defaults that matter most for the time: the LU solver, the stock (not the fa
 | simpeg | [`c56da9e`](https://github.com/YmerFlow/simpeg/commit/c56da9e961b7f1d6559a50cf4833970e7edf50c5), the commit the platform's inversion is built from |
 | libaarhusxyz | [`69057ba`](https://github.com/YmerFlow/libaarhusxyz/commit/69057baeecc68e023c9831a6e4f21c45aec51cf2), likewise |
 | meerkat-monitor | 0.4.1 |
-| Python, numpy, scipy, pandas | 3.12.12, 2.5.5 (Accelerate BLAS), 1.18.1, 3.1.2 |
+| Python | 3.12.12 on the M4 Max, 3.12.3 on the Core Ultra 7 |
+| numpy, scipy, pandas | 2.5.5 (with Accelerate BLAS on the M4 Max, OpenBLAS on the Core Ultra 7), 1.18.1, 3.1.2 |
 
-The pool forks its workers, as Python's default does on Linux before Python 3.14. simpeg's `invert()` profiles itself with `cProfile` throughout, on the platform and here.
+The pool forks its workers on both machines, as Python's default does on Linux before Python 3.14. simpeg's `invert()` profiles itself with `cProfile` throughout, on the platform and here.
 
 ### Hardware
 
 | machine | CPU | memory | operating system |
 |---|---|---|---|
 | Apple M4 Max laptop | 16 cores: 12 performance, 4 efficiency | 64 GB | macOS, on mains power, power saving off, other programs closed |
+| Intel Core Ultra 7 155H laptop | 16 cores, 22 threads: 6 performance cores with two threads each, 10 efficiency cores | 46 GiB visible to WSL2 | Windows 11 with Ubuntu 24.04 under WSL2, on mains power, "Best performance" power mode, otherwise idle |
 
-The runs on this page were made on 18 December 2026, one after another with a minute's pause between them.
+The runs on this page were made on 18 December 2026, on each machine one after another with a minute's pause between them.
 
 ## What differs from a platform job
 
-The software is the platform's; the hardware and operating system are not. A platform node has its own CPU and memory speed, runs Linux, and may share its cores with other jobs. The numerical libraries are those this environment resolved, which may be newer than the platform image's. The data are read from local files rather than from the platform's storage, and the outputs are not written back to it, so the platform's own reading and writing are not included. What should carry over is the split of the time between the pool and the single-core parts, and how it scales with workers.
+The software is the platform's; the hardware and operating system are not. A platform node has its own CPU and memory speed, runs Linux, and may share its cores with other jobs. The Core Ultra 7 runs Linux too, but in a virtual machine on a laptop. The numerical libraries are those this environment resolved, which may be newer than the platform image's. The data are read from local files rather than from the platform's storage, and the outputs are not written back to it, so the platform's own reading and writing are not included. What should carry over is the split of the time between the pool and the single-core parts, and how it scales with workers.
 
 ## Rerunning it
 

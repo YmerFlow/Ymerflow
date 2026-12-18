@@ -6,7 +6,8 @@ Reads every run folder under one machine's results folder, writes each run's num
 - ``timeline_<label>.png``: one run on one time axis: CPU use per core, memory, the forward,
   Jacobian and coefficient builds, and the data misfit against its target;
 - ``iterations_<label>.png``: each Gauss-Newton iteration's time, split by what it was spent on;
-- ``scaling_<label>.png``: wall time and speed-up against the number of workers;
+- ``scaling_<label>.png``: wall time and speed-up against the number of workers; with
+  ``--compare``, ``scaling.png``, the same for this machine and the other machines given;
 - ``model_<label>.png``: the inverted model beside the published one.
 
 The single-run figures use the median run (by wall time) at the headline worker count. A
@@ -15,6 +16,12 @@ markdown table of all runs is printed for the page.
 Usage
 -----
     python plot.py results/apple-m4-max --headline 12 --label m4max --figures ../../docs/benchmarks/figures
+
+With a second machine, run it on that machine's folder first, then add it to the first's:
+
+    python plot.py results/<second cpu> --headline 6 --label <second> --figures <folder>
+    python plot.py results/apple-m4-max --headline 12 --label m4max --figures ../../docs/benchmarks/figures \\
+        --compare results/<second cpu>
 """
 import argparse
 import json
@@ -146,10 +153,15 @@ def plain_log_axis(ax, axis="y"):
     getattr(ax, f"{axis}axis").set_minor_formatter(matplotlib.ticker.NullFormatter())
 
 
+def machine_name(cpu):
+    """A CPU name without the trademark marks Linux reports ("Intel(R) Core(TM) Ultra 7 155H")."""
+    return " ".join(cpu.replace("(R)", "").replace("(TM)", "").split())
+
+
 def describe(meta):
     """One line naming the hardware, for figure titles."""
     m = meta["machine"]
-    return f"{m['cpu']}, {meta['n_cpu']} workers, {meta['n_soundings']} soundings"
+    return f"{machine_name(m['cpu'])}, {meta['n_cpu']} workers, {meta['n_soundings']} soundings"
 
 
 def plot_timeline(run, path):
@@ -249,28 +261,54 @@ def plot_iterations(run, path):
     plt.close(fig)
 
 
-def plot_scaling(table, cpu, path):
-    """Median wall time and speed-up against the number of workers."""
-    med = table.groupby("n_cpu").wall_s.median()
+def plot_scaling(machines, path):
+    """Median wall time and speed-up against the number of workers, one line per machine.
+
+    Parameters
+    ----------
+    machines : list of (str, DataFrame)
+        Each machine's name and its table of run summaries (``n_cpu``, ``wall_s`` [s]).
+    path : Path
+        Where the figure is written.
+    """
     fig, (ax_t, ax_s) = plt.subplots(1, 2, figsize=(10, 4))
-    ax_t.plot(med.index, med.values, color=C_MAIN, lw=2, marker="o")
-    ax_t.set_xlabel("workers")
+    colors = [C_MAIN, C_WORKERS, C_FWD, C_JAC]
+    ticks = set()
+    for (name, table), color in zip(machines, colors):
+        # The median of the runs at each worker count
+        med = table.groupby("n_cpu").wall_s.median()
+        ticks |= set(med.index)
+        ax_t.plot(med.index, med.values, color=color, lw=2, marker="o", label=name)
+        if 1 in med.index:
+            # Speed-up over this machine's own one-worker run
+            ax_s.plot(med.index, med.loc[1] / med.values, color=color, lw=2, marker="o", label=name)
+    ticks = sorted(ticks)
+    ax_s.plot(ticks, ticks, color=INK2, lw=1, ls="--", label="ideal")
     ax_t.set_ylabel("wall time [s]")
     ax_t.set_ylim(bottom=0)
-    if 1 in med.index:
-        speedup = med.loc[1] / med
-        ax_s.plot(med.index, med.index, color=INK2, lw=1, ls="--", label="ideal")
-        ax_s.plot(med.index, speedup.values, color=C_MAIN, lw=2, marker="o", label="measured")
-        ax_s.set_ylabel("speed-up over one worker")
-        ax_s.legend(frameon=False, fontsize=9, loc="upper left")
-    ax_s.set_xlabel("workers")
+    ax_s.set_ylabel("speed-up over one worker")
+    ax_s.legend(frameon=False, fontsize=9, loc="upper left")     # names both panels' lines
     for ax in (ax_t, ax_s):
-        ax.set_xticks(med.index)
+        ax.set_xlabel("workers")
+        ax.set_xticks(ticks)
         ax.grid(color=GRID, lw=0.8)
         ax.set_axisbelow(True)
-    fig.suptitle(f"Scaling with the number of workers: {cpu}", x=0.02, ha="left", fontsize=12)
+    title = "Scaling with the number of workers"
+    if len(machines) == 1:
+        title += f": {machines[0][0]}"
+    fig.suptitle(title, x=0.02, ha="left", fontsize=12)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
+
+
+def load_summaries(results):
+    """Another machine's CPU name and run summaries, as plot.py wrote them on that folder."""
+    folders = [f for f in sorted(results.iterdir()) if (f / "summary.json").exists()]
+    if not folders:
+        sys.exit(f"no summary.json in {results}: run plot.py on that folder first")
+    table = pd.DataFrame([json.loads((f / "summary.json").read_text()) for f in folders])
+    meta = json.loads((folders[0] / "meta.json").read_text())
+    return machine_name(meta["machine"]["cpu"]), table
 
 
 def distance_km(x, y):
@@ -335,6 +373,9 @@ def main():
     p.add_argument("--headline", type=int, required=True, help="worker count of the headline runs")
     p.add_argument("--label", required=True, help="short machine name for figure file names")
     p.add_argument("--figures", type=Path, required=True, help="where the figures go")
+    p.add_argument("--compare", type=Path, nargs="+", default=[],
+                   help="other machines' results folders (plot.py run on them first) to add to "
+                        "the scaling figure, which is then written as scaling.png")
     a = p.parse_args()
 
     runs = [load_run(f) for f in sorted(a.results.iterdir()) if (f / "meta.json").exists()]
@@ -357,7 +398,11 @@ def main():
     a.figures.mkdir(parents=True, exist_ok=True)
     plot_timeline(median, a.figures / f"timeline_{a.label}.png")
     plot_iterations(median, a.figures / f"iterations_{a.label}.png")
-    plot_scaling(table, median["meta"]["machine"]["cpu"], a.figures / f"scaling_{a.label}.png")
+    # Scaling: this machine, then any others; with others it is no longer one machine's figure
+    machines = [(machine_name(median["meta"]["machine"]["cpu"]), table)]
+    machines += [load_summaries(folder) for folder in a.compare]
+    scaling_name = "scaling.png" if a.compare else f"scaling_{a.label}.png"
+    plot_scaling(machines, a.figures / scaling_name)
     if (median["folder"] / "model_l2.npz").exists():
         sys.path.insert(0, str(HERE))
         from run import fetch             # the published model comes from the same release
