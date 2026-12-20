@@ -393,6 +393,8 @@ def machine_info():
     info = dict(
         cpu=cpu_model(),
         logical_cpus=os.cpu_count(),
+        # Under WSL2 this is the virtual machine's topology (22 threads shown as 11 cores of
+        # two), not the chip's
         physical_cores=psutil.cpu_count(logical=False),
         memory_gib=round(psutil.virtual_memory().total / 1024**3, 1),
         os=platform.system(),
@@ -408,9 +410,24 @@ def machine_info():
     if shutil.which("nvidia-smi"):
         info["gpu"] = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
                                      capture_output=True, text=True, check=True).stdout.strip()
-    battery = psutil.sensors_battery()
-    info["on_mains_power"] = None if battery is None else bool(battery.power_plugged)
+    info["on_mains_power"] = on_mains_power()
     return info
+
+
+def on_mains_power():
+    """True on mains power, False on battery, None where it cannot be told.
+
+    On Linux every supply of type Mains is read: psutil looks only at supplies named AC or
+    AC0, and WSL2 (like many laptops) names it otherwise, e.g. AC1, so psutil reported a
+    plugged-in laptop as on battery.
+    """
+    mains = [p.parent for p in Path("/sys/class/power_supply").glob("*/type")
+             if p.read_text().strip() == "Mains"]
+    if mains:
+        return any((p / "online").read_text().strip() == "1" for p in mains)
+    import psutil
+    battery = psutil.sensors_battery()
+    return None if battery is None else bool(battery.power_plugged)
 
 
 def software_info():

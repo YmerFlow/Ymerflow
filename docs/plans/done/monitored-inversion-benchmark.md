@@ -1,6 +1,6 @@
 # Monitored inversion benchmark: one public line, simpeg baseline
 
-**State:** decided 2026-12-13, ready to implement
+**State:** decided 2026-12-13, implemented 2026-12-18 in YmerFlow/Ymerflow#154; where the implementation differs from the plan is under *As implemented* at the end
 **Labels:** docs, benchmark, inversion
 **Tracking:** YmerFlow/ymerflow-business#204
 
@@ -233,3 +233,12 @@ numpy, scipy and pandas come in with those, at whatever versions they resolve to
 - How anemone fits under simpeg's inversion (a simpeg simulation wrapping anemone, with the Jacobian from autograd or from anemone) is #198's question. The hook it needs is the `make_simulation` entry above.
 - The GPU run needs a GPU that suits the forward. On the M4 Max PyTorch reaches the GPU through Metal (MPS), which has no float64; a TEM forward may need float64 for the dynamic range of the Hankel transform. The second machine's GPU has float64 through CUDA, but like every workstation and gaming GPU it runs float64 at 1/64 of its float32 rate, which may leave it slower than the M4 Max's CPU cores in float64. So whether anemone works in float32 decides what (3) shows: in float32 both GPUs give a real GPU number; if it needs float64, the second machine shows the code running on a GPU, and a GPU speed number needs a data-center GPU (full-rate float64), which means a cloud node and a decision on its cost.
 - More benchmarks (a survey block, a platform node, a spatially constrained inversion) go in the same section once this one is done.
+
+## As implemented
+
+- The monitor samples every 0.5 s (`--interval`), not every 0.25 s.
+- There is no `--repeat`: `run.py` makes one run, and `run_all.sh` makes a machine's whole set (three headline runs, then the sweep, a minute apart). `--every` and `--max-iter` make the quick check, which writes to `results/_quick/`.
+- The gate filter comes from the in-use flags, as noted under question 4.
+- The time-transform matrices, built once on one core before the first forward, have a span of their own, so the figures show them apart from the forward.
+- The second machine's records are drawn with the first's on one scaling figure (`plot.py --compare`). Its cores-busy readings are left off the page: under WSL2, meerkat-monitor 0.4.1 sometimes counts the pool workers' CPU twice, because psutil's process start times shift by a second there. That double count, and the CPU of short-lived workers it misses on every platform, were passed to the meerkat-monitor work.
+- Under WSL2 psutil also read a plugged-in laptop as on battery, so the second machine's run records say `on_mains_power: false`. Windows reported mains power and an unchanged charge around the runs, and `run.py` now reads the mains supply directly.
