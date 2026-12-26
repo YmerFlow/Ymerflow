@@ -166,7 +166,7 @@ anemone's inversion is built for ground systems: one flight height for a whole l
 | a | forward only now; anemone's inversion in its own ticket in ymerflow-business, weighed together with GA-AEM's GALEI inversion (YmerFlow/ymerflow-business#76) as a second inversion engine beside simpeg's | this plan keeps its size; IP waits |
 | b | also an anemone LCI process type now | IP and few-layer models sooner; needs per-sounding heights and in-use handling added to its LCI, plus all the XYZ and output plumbing invert_tem already has |
 
-Decided 2026-12-26: a. The ticket for anemone's inversion is opened in ymerflow-business once this plan is committed, so it can link here.
+Decided 2026-12-26: a. The ticket for anemone's inversion is YmerFlow/ymerflow-business#218.
 
 ### 7. Where the comparison goes
 
@@ -290,7 +290,7 @@ The check that it is right: `python -c "import torch, anemone; print(torch.__ver
 
 ## Later, not decided here
 
-- anemone's inversion, with IP and few-layer models, alongside GALEI (question 6), in its own ymerflow-business ticket.
+- anemone's inversion, with IP and few-layer models, alongside GALEI (question 6): YmerFlow/ymerflow-business#218.
 - Altitude inversion itself (YmerFlow/ymerflow-business#187): this plan only gives it the height derivative for this forward.
 - IP through this class: anemone's Cole-Cole forward behind simpeg's mapping (`Wires` for resistivity, chargeability, time constant and exponent). The backend interface would grow a parameter set; nothing here stops it.
 - The front gate, in anemone or around it, once simpeg#47 settles how Workbench applies it.
