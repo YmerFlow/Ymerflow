@@ -1,6 +1,6 @@
 # anemone's forward inside invert_tem
 
-**State:** questions 1-7 decided 2026-12-26; to be committed before implementation starts
+**State:** decided 2026-12-26, ready to implement
 **Labels:** inversion, simulation, gpu, benchmark
 **Tracking:** YmerFlow/ymerflow-business#198 (its steps 1-3), YmerFlow/ymerflow-business#204 (the benchmark entry), YmerFlow/ymerflow-business#187 (altitude inversion, which the height derivative here serves)
 
