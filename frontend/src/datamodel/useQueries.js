@@ -623,6 +623,32 @@ export function useWorkspace(workspaceId, projectId = null, options = {}) {
   });
 }
 
+// The same three queries for use outside a component (setCurrentProject), sharing the hooks'
+// cache: a list the hooks already hold is returned without a request.
+export function fetchWorkspaces(queryClient, projectId) {
+  return queryClient.fetchQuery({
+    queryKey: queryKeys.workspaces(projectId),
+    queryFn: () => getWorkspaces(projectId),
+    staleTime: 30 * 1000,
+  });
+}
+
+export function fetchPublicWorkspaces(queryClient) {
+  return queryClient.fetchQuery({
+    queryKey: queryKeys.publicWorkspaces,
+    queryFn: getPublicWorkspaces,
+    staleTime: 30 * 1000,
+  });
+}
+
+export function fetchWorkspace(queryClient, workspaceId, projectId = null) {
+  return queryClient.fetchQuery({
+    queryKey: queryKeys.workspace(workspaceId, projectId),
+    queryFn: () => getWorkspace(workspaceId, projectId),
+    staleTime: 30 * 1000,
+  });
+}
+
 export function useSaveWorkspace(projectId) {
   const queryClient = useQueryClient();
   return useMutation({
