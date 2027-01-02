@@ -10,6 +10,22 @@ if (typeof window !== 'undefined') {
   window.__ymerflow_AuthContext = AuthContext;
 }
 
+// localStorage holds about 5 MB per site, and a single field of the user
+// record can outgrow that by itself (a plugin's full history list, for
+// instance). setItem then throws, and the login fails with a quota error.
+// The cached copy therefore keeps only fields up to this size [characters of
+// JSON]; the full record is still in memory and comes fresh from the server
+// on every refreshUser().
+const MAX_CACHED_FIELD_CHARS = 64 * 1024;
+
+// Write the user record to localStorage, leaving out any oversized field.
+function cacheUser(user) {
+  const small = Object.fromEntries(
+    Object.entries(user).filter(([, value]) => JSON.stringify(value ?? null).length <= MAX_CACHED_FIELD_CHARS)
+  );
+  localStorage.setItem('auth_user', JSON.stringify(small));
+}
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);  // { username, balance }
   const [token, setToken] = useState(null);
@@ -48,7 +64,7 @@ export const AuthProvider = ({ children }) => {
     setIsAuthenticated(true);
     justAuthenticatedRef.current = true;
     localStorage.setItem('auth_token', authToken);
-    localStorage.setItem('auth_user', JSON.stringify(userData));
+    cacheUser(userData);
     // Set token in API client
     setAuthToken(authToken);
     // Drop any prior user's cached queries; mounted observers refetch under the
@@ -84,7 +100,7 @@ export const AuthProvider = ({ children }) => {
 
   const updateUser = useCallback((updatedUser) => {
     setUser(updatedUser);
-    localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+    cacheUser(updatedUser);
   }, []);
 
   // Re-read the current user from the server and fold it into the cached copy.
@@ -103,7 +119,7 @@ export const AuthProvider = ({ children }) => {
       const fresh = await getUserAccount();
       setUser((prev) => {
         const merged = { ...(prev || {}), ...fresh };
-        localStorage.setItem('auth_user', JSON.stringify(merged));
+        cacheUser(merged);
         return merged;
       });
     } catch (err) {

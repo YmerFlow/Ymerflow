@@ -1,0 +1,7 @@
+# The benchmarks' Python environment (Python 3.12). simpeg and libaarhusxyz at the commits
+# the platform's production inversion is built from; numpy, scipy and pandas come in with
+# them and every run records the versions it used.
+simpeg @ git+https://github.com/YmerFlow/simpeg.git@c56da9e961b7f1d6559a50cf4833970e7edf50c5
+libaarhusxyz[normalisation] @ git+https://github.com/YmerFlow/libaarhusxyz.git@69057baeecc68e023c9831a6e4f21c45aec51cf2
+meerkat-monitor>=0.4.1
+matplotlib

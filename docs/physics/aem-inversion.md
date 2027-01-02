@@ -62,7 +62,7 @@ The 1D solution uses the Hankel transform for the frequency-domain solution (via
 - Pardiso (direct sparse, multi-threaded) — requires `pymatsolver.PardisoSolver`
 - Default spLU (SuperLU) — fallback
 
-**Parallelism**: Configurable `n_cpu` threads for sounding-parallel computation.
+**Parallelism**: `n_cpu` worker processes (a `multiprocessing.Pool`) compute the soundings in parallel, for each forward and each Jacobian. How an inversion's time divides between this pool and the single-core optimizer, measured on one public line, is in the benchmark [Inverting one line](../benchmarks/inversion-line.md).
 
 ### Model Discretization
 
